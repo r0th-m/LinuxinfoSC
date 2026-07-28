@@ -9,6 +9,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"strata/internal/collector/chainlog"
 )
 
 // statxEntry — Linux 上用 statx 拿 btime + 不污染 atime
@@ -22,7 +24,10 @@ const statxMask = unix.STATX_BASIC_STATS | unix.STATX_BTIME
 func statxEntry(path string) (*FileEntry, error) {
 	var sx unix.Statx_t
 	if err := unix.Statx(unix.AT_FDCWD, path, statxFlags, statxMask, &sx); err != nil {
-		// statx 可能在老内核 (<4.11) 不支持; 降级 Lstat
+		// statx 可能在老内核 (<4.11) 或 seccomp 容器里不可用; 降级 Lstat
+		// Note 去重: 全盘逐文件回退也只留一行 (带计数)
+		chainlog.Note("index.statx", "INDEX", chainlog.Miss,
+			"statx 失败 ("+err.Error()+"), 降级 lstat — btime 将缺失")
 		return lstatEntry(path)
 	}
 	e := &FileEntry{

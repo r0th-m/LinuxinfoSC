@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"strata/internal/collector/chainlog"
 )
 
 // IsRemoteSource — ut_host 是否表示一个远程来源 (排除本地登录: 空/控制台/回环/X display)。
@@ -46,14 +48,21 @@ func CollectFrom(baseDir string) *Report {
 		logins, boots := parseWtmp(data)
 		r.Logins = logins
 		r.Boots = boots
-	} else if !os.IsNotExist(err) && !os.IsPermission(err) {
+	} else if os.IsPermission(err) {
+		// 权限不足是预期降级 (通常非 root), 不记 error — 但显式留痕
+		chainlog.Note("loginhist.wtmp", "LOGINHIST", chainlog.Miss,
+			"/var/log/wtmp 权限不足不可读 (通常非 root), 成功登录/重启历史缺失")
+	} else if !os.IsNotExist(err) {
 		r.Errors = append(r.Errors, "读 /var/log/wtmp: "+err.Error())
 	}
 
-	// btmp — 失败登录 (爆破证据, 通常需 root; 读不了静默降级)
+	// btmp — 失败登录 (爆破证据, 通常需 root; 读不了显式降级留痕; 不存在属常态不记)
 	if data, err := os.ReadFile(filepath.Join(baseDir, "var/log/btmp")); err == nil {
 		r.BtmpReadable = true
 		r.Failed = parseBtmp(data)
+	} else if os.IsPermission(err) {
+		chainlog.Note("loginhist.btmp", "LOGINHIST", chainlog.Miss,
+			"/var/log/btmp 权限不足不可读 (通常非 root), 失败登录(爆破)面缺失")
 	}
 
 	return r

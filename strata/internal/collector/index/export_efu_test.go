@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
+
+// sIFREG — st_mode 常规文件类型位 (= unix.S_IFREG; x/sys 在 Windows 无此常量,
+// 这里写字面量让本测试跨平台可编译)
+const sIFREG = 0o100000
 
 func TestToEverythingPath(t *testing.T) {
 	cases := []struct{ in, vol, want string }{
@@ -45,11 +47,11 @@ func TestEFUFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 普通文件
-	if err := w.Write(&FileEntry{Path: "/etc/passwd", Size: 1234, Mode: unix.S_IFREG | 0o644}); err != nil {
+	if err := w.Write(&FileEntry{Path: "/etc/passwd", Size: 1234, Mode: sIFREG | 0o644}); err != nil {
 		t.Fatal(err)
 	}
 	// 含逗号的 Linux 文件名 (合法), 必须被 CSV 引号包裹
-	if err := w.Write(&FileEntry{Path: "/tmp/a,b.txt", Size: 7, Mode: unix.S_IFREG | 0o644}); err != nil {
+	if err := w.Write(&FileEntry{Path: "/tmp/a,b.txt", Size: 7, Mode: sIFREG | 0o644}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {

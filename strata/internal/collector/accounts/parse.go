@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"strata/internal/collector/chainlog"
 )
 
 // 本文件是纯文本解析层, 与平台无关 → 可在任意平台用 fixture 测试。
@@ -41,6 +43,9 @@ func CollectFrom(baseDir string) *Report {
 		mergeShadow(r.Accounts, parseShadow(string(data)))
 	} else {
 		r.ShadowReadable = false
+		// 显式留痕: 此前静默, 分析端无法区分"无空密码"与"根本没采到 shadow"
+		chainlog.Note("accounts.shadow", "ACCOUNTS", chainlog.Miss,
+			"/etc/shadow 不可读 (通常非 root), 密码状态降级 unknown — 空密码/过期判定失效")
 		for i := range r.Accounts {
 			r.Accounts[i].PasswdState = PasswdUnknown
 		}
@@ -174,8 +179,11 @@ func collectSudoers(baseDir string, r *Report) []SudoRule {
 	main := filepath.Join(baseDir, "etc/sudoers")
 	if data, err := os.ReadFile(main); err == nil {
 		out = append(out, parseSudoers(string(data), "/etc/sudoers")...)
-	} else if !os.IsNotExist(err) && !os.IsPermission(err) {
-		// 权限不足 (非 root) 是预期降级, 不记 error; 与 shadow 处理一致
+	} else if os.IsPermission(err) {
+		// 权限不足 (非 root) 是预期降级, 不记 error; 与 shadow 处理一致 — 但要显式留痕
+		chainlog.Note("accounts.sudoers", "ACCOUNTS", chainlog.Miss,
+			"/etc/sudoers 权限不足不可读 (通常非 root), sudo 授权面缺失")
+	} else if !os.IsNotExist(err) {
 		r.Errors = append(r.Errors, "读 /etc/sudoers: "+err.Error())
 	}
 

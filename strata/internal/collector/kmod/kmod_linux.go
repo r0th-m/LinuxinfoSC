@@ -26,6 +26,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // Module — 单个内核模块的完整画像
@@ -172,6 +174,19 @@ func Collect(outputDir string) (artefacts []string, err error) {
 	}
 
 	rep.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+	// 关键降级显式留痕: 此前只落在 JSON 标志位里, 日志不可见
+	if rep.KallsymsHidden {
+		chainlog.Note("kmod.kallsyms_hidden", "KMOD", chainlog.Miss,
+			"kallsyms 地址被隐藏 (kptr_restrict=2), 三视角对账降为二视角")
+	}
+	if rep.KernelModulesDirMissing {
+		chainlog.Note("kmod.modules_dir", "KMOD", chainlog.Miss,
+			"/lib/modules/$(uname -r) 不存在 (自定义/裁剪内核?), on-disk 对账整组失效")
+	}
+	// 模块错误汇总进统一日志
+	for _, e := range rep.Errors {
+		chainlog.RecordAuto("KMOD", e)
+	}
 	return writeReport(outputDir, rep)
 }
 

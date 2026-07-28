@@ -9,6 +9,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // Collect — L2 认证面采集入口, 写出 accounts.json (进 manifest 计哈希)。
@@ -21,6 +23,11 @@ func Collect(outputDir string) (artefacts []string, err error) {
 		r.Host = h
 	}
 	r.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+
+	// 模块错误汇总进统一日志 (降级点已在 parse 层 Note 留痕)
+	for _, e := range r.Errors {
+		chainlog.RecordAuto("ACCOUNTS", e)
+	}
 
 	path := filepath.Join(outputDir, "accounts.json")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

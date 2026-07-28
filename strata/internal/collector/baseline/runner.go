@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // Collect — L1 完整性基线对比入口, 写出 baseline.json。dirs 空则用 DefaultDirs。
@@ -17,6 +19,11 @@ func Collect(outputDir string, dirs []string) (artefacts []string, err error) {
 		r.Host = h
 	}
 	r.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+
+	// 模块错误汇总进统一日志 (含"未识别包管理器"类常态缺口, RecordAuto 自动分级)
+	for _, e := range r.Errors {
+		chainlog.RecordAuto("BASELINE", e)
+	}
 
 	path := filepath.Join(outputDir, "baseline.json")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

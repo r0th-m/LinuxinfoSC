@@ -9,6 +9,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"strata/internal/collector/chainlog"
 )
 
 // md5File — 算文件 MD5。Linux: O_NOATIME 不污染 atime (需 owner/CAP_FOWNER,
@@ -16,6 +18,8 @@ import (
 func md5File(path string) (string, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOATIME|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err == unix.EPERM { // 非 owner 不能 O_NOATIME, 降级 (代价: atime 会变)
+		chainlog.Note("baseline.noatime", "BASELINE", chainlog.Miss,
+			"O_NOATIME 被拒 (EPERM, 非 owner), 降级普通 open — atime 可能被触碰")
 		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	}
 	if err != nil {

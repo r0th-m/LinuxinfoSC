@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"strata/internal/collector/chainlog"
 	"strata/internal/collector/triage"
 )
 
@@ -132,6 +133,12 @@ func Run(hits []triage.Hit, opts Opts) ([]string, Stats, error) {
 
 	stats.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
 	stats.ElapsedMs = time.Since(startedAt).Milliseconds()
+
+	// 单文件失败明细在 deepscan.jsonl 的 err 字段; 统一日志只记聚合计数, 防刷屏
+	if stats.Errors > 0 {
+		chainlog.Record("DEEPSCAN", chainlog.Fail,
+			fmt.Sprintf("%d 个文件深采失败 (明细见 deepscan.jsonl 的 err 字段)", stats.Errors))
+	}
 
 	if err := writeStatsManifest(opts.OutputDir, stats); err != nil {
 		return nil, stats, err

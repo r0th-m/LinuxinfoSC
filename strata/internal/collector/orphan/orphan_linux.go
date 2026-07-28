@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // MaxBinaryBytes — 单个 orphan binary 最多 copy 多少字节 (避免证据包爆)
@@ -130,6 +132,10 @@ func Collect(outputDir string) (artefacts []string, err error) {
 	}
 
 	rep.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+	// 模块错误汇总进统一日志 ("非 root 跑..." 会被 RecordAuto 判为 MISS)
+	for _, e := range rep.Errors {
+		chainlog.RecordAuto("ORPHAN", e)
+	}
 	if err := writeReport(outputDir, rep); err != nil {
 		return nil, err
 	}

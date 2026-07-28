@@ -185,7 +185,8 @@ sudo ./strata collect \
 
 ```
 evidence-<host>-<id>/
-├── manifest.json       # 工具版本 + 时间窗 + 逐项 SHA256(监管链)
+├── manifest.json       # 工具版本 + 时间窗 + 时区锚点(timezone/tz_offset) + 采集足迹(footprint) + 逐项 SHA256(监管链)
+├── _COLLECT_ERRORS.log # 统一错误/降级日志: [RFC3339] [MODULE] MISS|FAIL 消息 (MISS=常态缺口 FAIL=真失败)
 ├── volatile.json       # L2: 进程/网络/持久化/可触发态(直读 /proc 与 /sys)
 ├── index.efu           # L0: voidtools Everything 兼容索引(拖进 Windows 毫秒检索)
 ├── index.jsonl         # L0: JSONL 行式(jq 友好, 可灌 DuckDB/SQLite)

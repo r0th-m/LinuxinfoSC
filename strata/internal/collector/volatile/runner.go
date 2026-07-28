@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // Collect — L2 全量采集, 按 RFC3227 在 L0 之前调用
@@ -47,6 +49,11 @@ func Collect(outputDir string) (artefacts []string, err error) {
 	}
 
 	snap.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+
+	// 模块错误汇总进统一日志 (散在 volatile.json 里的 errors[] 同时进 _COLLECT_ERRORS.log)
+	for _, e := range snap.Errors {
+		chainlog.RecordAuto("VOLATILE", e)
+	}
 
 	path := filepath.Join(outputDir, "volatile.json")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

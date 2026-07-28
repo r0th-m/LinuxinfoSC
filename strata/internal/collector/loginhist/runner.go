@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // Collect — L2 登录历史采集入口, 写出 loginhist.json (进 manifest 计哈希)
@@ -18,6 +20,11 @@ func Collect(outputDir string) (artefacts []string, err error) {
 		r.Host = h
 	}
 	r.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+
+	// 模块错误汇总进统一日志 (wtmp/btmp 权限降级已在 parse 层 Note 留痕)
+	for _, e := range r.Errors {
+		chainlog.RecordAuto("LOGINHIST", e)
+	}
 
 	path := filepath.Join(outputDir, "loginhist.json")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

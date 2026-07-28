@@ -15,6 +15,7 @@ import (
 	"strata/internal/analyzer/hunt"
 	"strata/internal/collector/accounts"
 	"strata/internal/collector/baseline"
+	"strata/internal/collector/chainlog"
 	"strata/internal/collector/deepscan"
 	"strata/internal/collector/ebpf"
 	"strata/internal/collector/index"
@@ -127,13 +128,35 @@ func runPreflight(args []string) {
 func runCollect(args []string) {
 	opts := index.ParseCollectFlags(args)
 
-	// 默认必跑 preflight, 除非 --force
+	// 默认必跑 preflight, 除非 --force; 结果摘要进 manifest footprint (监管链 ③)
+	pfSum := &index.PreflightSummary{}
 	if !opts.Force {
 		report, _ := trust.Run()
-		if report != nil && report.HasCritical() {
-			report.PrintHuman(os.Stderr)
-			fmt.Fprintln(os.Stderr, "\n[collect] preflight 发现严重问题; 使用 --force 强制继续")
-			os.Exit(3)
+		if report != nil {
+			pfSum.Ran = true
+			for _, f := range report.Findings {
+				switch f.Severity {
+				case trust.SevCritical:
+					pfSum.Critical++
+				case trust.SevWarn:
+					pfSum.Warn++
+				default:
+					pfSum.Info++
+				}
+			}
+			if report.HasCritical() {
+				report.PrintHuman(os.Stderr)
+				fmt.Fprintln(os.Stderr, "\n[collect] preflight 发现严重问题; 使用 --force 强制继续")
+				os.Exit(3)
+			}
+		}
+	}
+	footprint := index.FootprintFromOpts(opts, pfSum)
+
+	// 硬失败退出前的收尾: 尽力落盘 _COLLECT_ERRORS.log + footprint (manifest 可能还没写)
+	finalize := func() {
+		if err := index.FinalizeChainLog(opts.OutputDir, footprint); err != nil {
+			fmt.Fprintf(os.Stderr, "[collect] 收尾日志写入失败 (graceful): %v\n", err)
 		}
 	}
 
@@ -149,6 +172,8 @@ func runCollect(args []string) {
 		fmt.Fprintln(os.Stderr, "─── L2 易失态采集 (RFC3227 优先) ───")
 		arts, err := volatile.Collect(opts.OutputDir)
 		if err != nil {
+			chainlog.Record("VOLATILE", chainlog.Fail, "L2 采集失败: "+err.Error())
+			finalize()
 			fmt.Fprintf(os.Stderr, "[collect] L2 失败: %v\n", err)
 			os.Exit(1)
 		}
@@ -159,6 +184,7 @@ func runCollect(args []string) {
 		if !opts.NoOrphanExe {
 			arts, err := orphan.Collect(opts.OutputDir)
 			if err != nil {
+				chainlog.Record("ORPHAN", chainlog.Fail, "orphan-exe 采集失败: "+err.Error())
 				fmt.Fprintf(os.Stderr, "[collect] orphan-exe 失败 (graceful): %v\n", err)
 			}
 			l2Artefacts = append(l2Artefacts, arts...)
@@ -169,6 +195,7 @@ func runCollect(args []string) {
 		if !opts.NoKmod {
 			arts, err := kmod.Collect(opts.OutputDir)
 			if err != nil {
+				chainlog.Record("KMOD", chainlog.Fail, "kmod 采集失败: "+err.Error())
 				fmt.Fprintf(os.Stderr, "[collect] kmod 失败 (graceful): %v\n", err)
 			}
 			l2Artefacts = append(l2Artefacts, arts...)
@@ -179,6 +206,7 @@ func runCollect(args []string) {
 		if !opts.NoAccounts {
 			arts, err := accounts.Collect(opts.OutputDir)
 			if err != nil {
+				chainlog.Record("ACCOUNTS", chainlog.Fail, "账号采集失败: "+err.Error())
 				fmt.Fprintf(os.Stderr, "[collect] 账号采集失败 (graceful): %v\n", err)
 			}
 			l2Artefacts = append(l2Artefacts, arts...)
@@ -192,6 +220,7 @@ func runCollect(args []string) {
 		if !opts.NoLoginHist {
 			arts, err := loginhist.Collect(opts.OutputDir)
 			if err != nil {
+				chainlog.Record("LOGINHIST", chainlog.Fail, "登录历史采集失败: "+err.Error())
 				fmt.Fprintf(os.Stderr, "[collect] 登录历史采集失败 (graceful): %v\n", err)
 			}
 			l2Artefacts = append(l2Artefacts, arts...)
@@ -205,6 +234,7 @@ func runCollect(args []string) {
 		if !opts.NoBaseline {
 			arts, err := baseline.Collect(opts.OutputDir, nil)
 			if err != nil {
+				chainlog.Record("BASELINE", chainlog.Fail, "完整性基线采集失败: "+err.Error())
 				fmt.Fprintf(os.Stderr, "[collect] 完整性基线采集失败 (graceful): %v\n", err)
 			}
 			l2Artefacts = append(l2Artefacts, arts...)
@@ -236,6 +266,8 @@ func runCollect(args []string) {
 		l0Err = index.RunQuick(opts, l2Artefacts...)
 	}
 	if l0Err != nil {
+		chainlog.Record("INDEX", chainlog.Fail, "L0 索引失败: "+l0Err.Error())
+		finalize()
 		fmt.Fprintf(os.Stderr, "[collect] L0 失败: %v\n", l0Err)
 		os.Exit(1)
 	}
@@ -246,6 +278,8 @@ func runCollect(args []string) {
 		fmt.Fprintf(os.Stderr, "─── 分诊评分: %d 项命中(阈值=%d) ───\n", len(hits), opts.TriageThreshold)
 		l1Stats, l1Arts, err := runDeepScan(opts, hits)
 		if err != nil {
+			chainlog.Record("DEEPSCAN", chainlog.Fail, "L1 深采失败: "+err.Error())
+			finalize()
 			fmt.Fprintf(os.Stderr, "[collect] L1 失败: %v\n", err)
 			os.Exit(1)
 		}
@@ -254,6 +288,10 @@ func runCollect(args []string) {
 			fmt.Fprintf(os.Stderr, "[collect] 更新 manifest 失败: %v\n", err)
 		}
 	}
+
+	// 监管链收尾 (②③): _COLLECT_ERRORS.log 落盘 + footprint 写入 manifest + 日志纳入固证
+	// 必须在签名之前 — 签名覆盖的 manifest 已含 footprint 与日志哈希
+	finalize()
 
 	// M6.1: Ed25519 整包签名(签 manifest.json, 它已包含每个 artefact 的 SHA256)
 	if opts.SignKey != "" {

@@ -10,7 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
+
+	"strata/internal/collector/chainlog"
 )
 
 // EntryTap — 让外部模块(如分诊评分器)旁路消费 L0 entry 流, 零额外扫盘
@@ -106,6 +109,7 @@ func RunQuickWithTap(opts *CollectOpts, tap EntryTap, extraArtefacts ...string) 
 	}
 
 	// 写 manifest (M0 证据包契约的核心: 逐项 SHA256, 可独立验真)
+	tzName, tzOff := tzAnchor(startedAt)
 	mf := Manifest{
 		Tool:        "strata",
 		ToolVersion: "v0.0.1",
@@ -121,6 +125,8 @@ func RunQuickWithTap(opts *CollectOpts, tap EntryTap, extraArtefacts ...string) 
 		Stats:       stats,
 		GoVersion:   runtime.Version(),
 		Artefacts:   nil,
+		Timezone:    tzName,
+		TzOffset:    tzOff,
 	}
 	for _, name := range append(extraArtefacts, "index.efu", "index.jsonl") {
 		p := filepath.Join(opts.OutputDir, name)
@@ -149,6 +155,8 @@ func RunQuickWithTap(opts *CollectOpts, tap EntryTap, extraArtefacts ...string) 
 }
 
 // Manifest — 证据包契约 (M0 版, M3 升级为 Ed25519 整包签名)
+// additive 纪律: 只加字段不改语义, 老证据包用新 loader、新证据包用老 loader 都可解析
+// (encoding/json 未知字段忽略 / 缺失字段零值)
 type Manifest struct {
 	Tool        string     `json:"tool"`
 	ToolVersion string     `json:"tool_version"`
@@ -164,6 +172,74 @@ type Manifest struct {
 	Stats       Stats      `json:"stats"`
 	GoVersion   string     `json:"go_version"`
 	Artefacts   []Artefact `json:"artefacts"`
+	// 时区锚点 (监管链 ①): UTC 时间窗之外的本地时区参照, 给分析端换算本地时间线用
+	Timezone   string `json:"timezone"`   // IANA 名 (/etc/timezone → /etc/localtime 软链 → time.Local)
+	TzOffset   int    `json:"tz_offset"`  // 采集时刻本地相对 UTC 偏移 (秒, 东正西负)
+	Footprint  *Footprint `json:"footprint,omitempty"` // 采集足迹 (监管链 ③), collect 末尾 FinalizeChainLog 写入
+}
+
+// Footprint — 采集足迹 (监管链 ③): 行为级, 不逐命令 (Strata 零外部命令调用)
+type Footprint struct {
+	ModulesEnabled []string          `json:"modules_enabled"`        // 实际跑了的模块
+	ModulesSkipped []string          `json:"modules_skipped"`        // 被 --quick / --no-* 跳过的模块
+	Degradations   []string          `json:"degradations,omitempty"` // 关键降级事件 (同 _COLLECT_ERRORS.log 的 MISS 流)
+	Preflight      *PreflightSummary `json:"preflight,omitempty"`
+}
+
+// PreflightSummary — preflight (trust.Run) 结果摘要: findings 按级别计数
+type PreflightSummary struct {
+	Ran      bool `json:"ran"` // --force 跳过 preflight 时为 false
+	Critical int  `json:"critical"`
+	Warn     int  `json:"warn"`
+	Info     int  `json:"info"`
+}
+
+// FootprintFromOpts — 按 collect 参数推导模块启用/跳过清单
+func FootprintFromOpts(opts *CollectOpts, pf *PreflightSummary) *Footprint {
+	fp := &Footprint{Preflight: pf}
+	// (模块名, 是否被跳过) — L0 index 永远跑
+	steps := []struct {
+		name    string
+		skipped bool
+	}{
+		{"volatile", opts.Quick},
+		{"orphan-exe", opts.Quick || opts.NoOrphanExe},
+		{"kmod", opts.Quick || opts.NoKmod},
+		{"accounts", opts.Quick || opts.NoAccounts},
+		{"loginhist", opts.Quick || opts.NoLoginHist},
+		{"baseline", opts.Quick || opts.NoBaseline},
+		{"index", false},
+		{"deepscan", opts.Quick || opts.NoDeepScan},
+	}
+	for _, s := range steps {
+		if s.skipped {
+			fp.ModulesSkipped = append(fp.ModulesSkipped, s.name)
+		} else {
+			fp.ModulesEnabled = append(fp.ModulesEnabled, s.name)
+		}
+	}
+	return fp
+}
+
+// tzAnchor — 时区锚点: IANA 名 + 采集时刻本地偏移秒
+// 名称来源优先级: /etc/timezone (Debian 系) → /etc/localtime 软链指向的 zoneinfo 路径
+// (RHEL/SUSE/Arch 系) → time.Local 的名称; 偏移始终取 time.Local 实际生效值
+func tzAnchor(now time.Time) (name string, offsetSec int) {
+	if data, err := os.ReadFile("/etc/timezone"); err == nil {
+		name = strings.TrimSpace(string(data))
+	}
+	if name == "" {
+		if tgt, err := os.Readlink("/etc/localtime"); err == nil {
+			if i := strings.Index(tgt, "zoneinfo/"); i >= 0 {
+				name = tgt[i+len("zoneinfo/"):]
+			}
+		}
+	}
+	if name == "" {
+		name = time.Local.String()
+	}
+	_, offsetSec = now.In(time.Local).Zone()
+	return name, offsetSec
 }
 
 type Artefact struct {
@@ -202,6 +278,44 @@ func AppendArtefacts(outputDir string, newPhase string, names ...string) error {
 		}
 		sum, _ := sha256File(p)
 		mf.Artefacts = append(mf.Artefacts, Artefact{Name: n, Size: fi.Size(), SHA256: sum})
+	}
+	return writeManifest(mfPath, &mf)
+}
+
+// FinalizeChainLog — collect 末尾收尾 (监管链 ②③):
+//  1. 落盘 _COLLECT_ERRORS.log (chainlog 全部事件, 含 MISS 降级流)
+//  2. 把 footprint (含 MISS 降级摘要) 写入 manifest
+//  3. 把日志文件纳入 manifest artefacts (SHA256 固证, 签名随之覆盖)
+//
+// manifest 不存在时 (L0 失败的硬退出路径) 仍尽力写日志, 只跳过 manifest 更新。
+func FinalizeChainLog(outputDir string, fp *Footprint) error {
+	logName, err := chainlog.WriteFile(outputDir)
+	if err != nil {
+		return err
+	}
+	mfPath := filepath.Join(outputDir, "manifest.json")
+	data, err := os.ReadFile(mfPath)
+	if err != nil {
+		return fmt.Errorf("读 manifest (日志已落盘 %s): %w", logName, err)
+	}
+	var mf Manifest
+	if err := json.Unmarshal(data, &mf); err != nil {
+		return err
+	}
+	if fp != nil {
+		fp.Degradations = chainlog.MissSummaries()
+		mf.Footprint = fp
+	}
+	have := map[string]bool{}
+	for _, a := range mf.Artefacts {
+		have[a.Name] = true
+	}
+	if !have[logName] {
+		p := filepath.Join(outputDir, logName)
+		if fi, err := os.Stat(p); err == nil {
+			sum, _ := sha256File(p)
+			mf.Artefacts = append(mf.Artefacts, Artefact{Name: logName, Size: fi.Size(), SHA256: sum})
+		}
 	}
 	return writeManifest(mfPath, &mf)
 }
