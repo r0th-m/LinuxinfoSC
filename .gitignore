@@ -1,0 +1,18 @@
+# 编译产物与临时文件
+bin/
+*.test
+*.out
+internal/collector/ebpf/bytecode/*.unstripped
+/tmp-*/
+.strata-tmp/
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 证据包/样本(真实机器数据,永不入库)
+evidence*/
+*-evidence/
+Forensic_*/
+LinuxSC_*/
+*.tar.gz
