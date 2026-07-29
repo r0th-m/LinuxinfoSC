@@ -20,12 +20,13 @@ import (
 
 // AnalyzeOpts
 type AnalyzeOpts struct {
-	BundleDir  string
-	OutputDir  string // 默认 = BundleDir(分析结果与证据包同目录)
-	NoVerify   bool   // 跳过 manifest SHA256 验真
-	NoTimeline bool   // 不构建 timeline.jsonl(对大索引很省)
-	Window     string // 时间窗, 形如 "48h" / "7d" / ""
-	MaxEvents  int
+	BundleDir   string
+	OutputDir   string // 默认 = BundleDir(分析结果与证据包同目录)
+	NoVerify    bool   // 跳过 manifest SHA256 验真
+	NoTimeline  bool   // 不构建 timeline.jsonl(对大索引很省)
+	Window      string // 时间窗, 形如 "48h" / "7d" / ""
+	MaxEvents   int
+	RulesetPath string // 外置规则集 JSON; 空 = 内嵌默认 (verdict/ruleset/baseline.json)
 }
 
 func ParseAnalyzeFlags(args []string) *AnalyzeOpts {
@@ -36,6 +37,7 @@ func ParseAnalyzeFlags(args []string) *AnalyzeOpts {
 	fs.BoolVar(&o.NoTimeline, "no-timeline", false, "不构建三态时间线")
 	fs.StringVar(&o.Window, "window", "", "时间窗, 如 48h / 7d, 仅保留窗内事件")
 	fs.IntVar(&o.MaxEvents, "max-events", 10000, "时间线最大事件数")
+	fs.StringVar(&o.RulesetPath, "ruleset", "", "外置规则集 JSON 路径(默认内嵌 baseline)")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "用法: strata analyze <evidence-dir> [参数]")
 		fs.PrintDefaults()
@@ -78,8 +80,14 @@ func Run(opts *AnalyzeOpts) error {
 		// 不打印, 没签是常态
 	}
 
+	// 规则集: 外置文件优先, 缺省内嵌默认; 坏文件在此明确报错 (不静默回退)
+	rs, err := verdict.LoadRuleSet(opts.RulesetPath)
+	if err != nil {
+		return fmt.Errorf("加载规则集: %w", err)
+	}
+
 	// 研判评分
-	v := verdict.Run(b)
+	v := verdict.RunWith(b, rs)
 
 	// 多源对账(并入 findings)
 	v.Findings = append(v.Findings, integrity.Run(b)...)

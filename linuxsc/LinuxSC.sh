@@ -5,6 +5,7 @@
 #         姊妹篇: WinInfoSC.bat (Windows 采集端)
 #  编写依据: LINUXSC_SPEC.md (采集规格书 §一/§二/§三/§四)
 #  用法: chmod +x LinuxSC.sh && sudo ./LinuxSC.sh [输出基目录]
+#  可选环境变量: LINUXSC_RPM_VA_ALL=1 — 追加全量 rpm -Va (分钟级, 默认只校关键包)
 #  输出: <基目录>/LinuxSC_<IP>_<主机名>/
 #  契约文件(与分析端摄取管线零适配对接, 格式对齐 WinInfoSC.bat):
 #    _COLLECTION_TIME.txt    采集开始时刻 + 时区
@@ -17,7 +18,7 @@
 # set -u: 未定义变量即报错(防拼写事故); 不用 set -e: 单点失败绝不中止
 set -u
 
-SCRIPT_VER="1.2"
+SCRIPT_VER="1.3"
 
 # v1.1 修复: 补 sbin 路径——sshd/iptables/vipw 等在 /usr/sbin|/sbin,
 # deb 系最小 PATH(尤其 sudo 环境)常不含, 致 sshd -T 等探测误报「不存在」
@@ -648,6 +649,8 @@ runshp "$OUTDIR/RootkitHunt/packet_socket_fd.txt" ls \
 # ===============================================================
 # 【P1-2】软件包完整性校验(UAC 盲区, Ebury/PAM 后门)
 #   rpm 系: rpm -Va openssh-server pam keyutils-libs
+#           可选全量: LINUXSC_RPM_VA_ALL=1 ./LinuxSC.sh 追加 rpm -Va 全量
+#           (分钟级慢, 默认关; 产物 rpm_Va_all.txt, 分析端同格式消费)
 #   deb 系: debsums -s openssh-server libpam-modules libkeyutils1
 #           (debsums 非默认安装, 缺失则记缺口 + dpkg -V 兜底)
 # ===============================================================
@@ -655,6 +658,12 @@ echo "[*] [P1] 软件包完整性校验(openssh/pam/keyutils)..."
 
 if command -v rpm >/dev/null 2>&1; then
     run "$OUTDIR/RootkitHunt/rpm_Va_keypkgs.txt" rpm -Va openssh-server pam keyutils-libs
+    if [ "${LINUXSC_RPM_VA_ALL:-0}" = "1" ]; then
+        echo "[*] [P1] 全量 rpm -Va (分钟级, 请耐心等待)..."
+        run "$OUTDIR/RootkitHunt/rpm_Va_all.txt" rpm -Va
+    else
+        logmiss "全量 rpm -Va 未开启(分钟级慢; 需要时以 LINUXSC_RPM_VA_ALL=1 重采)"
+    fi
 elif command -v dpkg >/dev/null 2>&1; then
     if command -v debsums >/dev/null 2>&1; then
         run "$OUTDIR/RootkitHunt/debsums_keypkgs.txt" debsums -s openssh-server libpam-modules libkeyutils1

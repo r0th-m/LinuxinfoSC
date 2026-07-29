@@ -3,7 +3,7 @@
 > 零信任、单二进制、"索引优先 / 按需深采"的 Linux/macOS 应急响应(DFIR)工具
 > 采集 / 分析 / 输出三段严格分离,证据包可独立归档、可对老证据用新规则反复重评
 
-[![version](https://img.shields.io/badge/version-v0.0.1-blue)]() [![go](https://img.shields.io/badge/go-1.19+-00ADD8)]() [![deps](https://img.shields.io/badge/外部依赖-1-green)]() [![binary](https://img.shields.io/badge/二进制-4.6MB-orange)]()
+[![version](https://img.shields.io/badge/version-v0.0.1-blue)]() [![go](https://img.shields.io/badge/go-1.22+-00ADD8)]() [![deps](https://img.shields.io/badge/外部依赖-2-green)]() [![binary](https://img.shields.io/badge/二进制-12.8MB-orange)]()
 
 ---
 
@@ -57,15 +57,15 @@ Strata 把这五项合一并补齐空缺。核心思路:**EFU 的"采索引不�
 
 | 项 | 要求 | 说明 |
 |---|---|---|
-| **Go** | **>= 1.19**(`go.mod` 声明值;推荐 1.21+) | 代码本身只用 `os.ReadFile` 等 ≤1.16 特性,无泛型;依赖 `golang.org/x/sys v0.15.0` 自身要求 ≥1.18。把 go.mod 改到 `go 1.18` 也可编译,但**默认按声明走**:Go 1.19 以下 `go build`/`go mod tidy` 会拒绝 |
+| **Go** | **>= 1.22**(`go.mod` 声明值) | `github.com/knqyf263/go-rpmdb`(rpm 基线依赖) 要求 ≥1.22,故声明值从 1.19 上调 |
 | 操作系统 | Linux x86_64/arm64(完整) · macOS arm64(M6.1: process/persistence/triggerable 完整, network limited) | macOS network 留 M6.2,Linux/macOS 之外是 stub |
 | 工具链 | git · make(可选,可直接 `go build`) | `make` 仅为方便,核心命令是 `go build ./cmd/strata` |
 
 ```bash
 # 检查 Go 版本
-go version    # 应输出 go1.19.x 或更高
+go version    # 应输出 go1.22.x 或更高
 
-# 编译 4.6MB 单二进制(纯 Go 静态链接, CGO_ENABLED=0)
+# 编译 ~12.8MB 单二进制(纯 Go 静态链接, CGO_ENABLED=0)
 make build
 
 # 全平台交叉编译
@@ -75,9 +75,20 @@ make build-all   # linux/{amd64,arm64} + darwin/arm64
 make smoke
 ```
 
-**唯一依赖**:`golang.org/x/sys`(Go 官方扩展,用于 Linux `statx` + `O_NOATIME`)。**零外部命令调用**——全程直读 `/proc` `/sys`,不使用 `ps`/`ss`/`systemctl`/`netstat`/`find` 等。
+**两个外部依赖**(许可证均宽松、与闭源分发兼容,详见 [NOTICE.md](./NOTICE.md)):
 
-> **为什么是 1.19 而不是更低**:`go.mod` 里 `go 1.19` 行是开发时 `go1.19.8` 默认写入的,代码并未真正使用 1.19 特性。若你必须用 Go 1.18,自行把 go.mod 改成 `go 1.18` 即可编译(已验证依赖兼容)。但官方支持版本以 `go.mod` 声明为准:**Go 1.19 及以上**。
+- `golang.org/x/sys`(BSD-3,Go 官方扩展):Linux `statx` + `O_NOATIME` 等 syscall 包装
+- `github.com/knqyf263/go-rpmdb`(MIT,trivy/fanal 同款,活跃维护):L1 完整性基线的
+  rpmdb 纯 Go 解析(Berkeley DB + sqlite 双后端,CentOS7 到 Fedora/openEuler 新系通吃;
+  sqlite 后端经纯 Go 的 modernc 转译驱动,无 cgo)。代价:二进制从 4.6MB 涨到 ~12.8MB,
+  增量几乎全是 sqlite 驱动——若只要 CentOS/RHEL ≤8 的 BDB 支持,可后续用 build tag
+  裁掉 sqlite 后端(未做,先保功能完整)
+
+**零外部命令调用**——全程直读 `/proc` `/sys` / rpmdb,不使用 `ps`/`ss`/`systemctl`/`netstat`/`find`/`rpm`/`dpkg` 等。
+
+> **已知上游瑕疵**:go-rpmdb 的 ndb 探测分支在格式不符时不关文件句柄(Linux 下无害,
+> Windows 开发机上会锁文件;ndb 是 SUSE 实验性格式,实际部署几乎为零)。已向上游留意的
+> 权宜:测试侧尽力清理临时目录。生产路径(Linux 采集)不受影响。
 
 ---
 
@@ -360,7 +371,7 @@ sudo ./strata trace -o ./trace-evd --duration 10m --events all
 | 真 eBPF vs perf-tracing | **真 eBPF + embed 预编译 bytecode** | 内核侧过滤,user-space CPU 低;真 eBPF 才能在高负载机器不丢事件 |
 | CO-RE vs 硬编码 | **硬编码 tracepoint layout** | tracepoint ctx 内核稳定;CO-RE 解析复杂度高 5×,工程不划算 |
 | 老 map_def vs BTF maps | **老 `struct bpf_map_def`** | 自写 loader 解析容易;ringbuf 5 个字段够 |
-| 引 cilium/ebpf vs 自写 | **自写 syscall 包装** | Strata 唯一外部 dep 仍是 `golang.org/x/sys`;不破坏轻依赖纪律 |
+| 引 cilium/ebpf vs 自写 | **自写 syscall 包装** | trace 路径零新增 dep(外部 dep 仅 `x/sys` + baseline 用的 `go-rpmdb`);不破坏轻依赖纪律 |
 | 内核基线 | **≥5.8 (BPF ringbuf)** | 比 5.8 老的内核请用 `collect` 的 L2 易失态 |
 
 ### 限制

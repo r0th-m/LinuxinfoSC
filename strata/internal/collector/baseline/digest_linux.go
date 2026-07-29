@@ -4,7 +4,9 @@ package baseline
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
+	"hash"
 	"io"
 	"os"
 
@@ -13,9 +15,10 @@ import (
 	"strata/internal/collector/chainlog"
 )
 
-// md5File — 算文件 MD5。Linux: O_NOATIME 不污染 atime (需 owner/CAP_FOWNER,
+// digestFile — 算文件摘要 (algo: "md5" / "sha256", 未知降级 md5)。
+// Linux: O_NOATIME 不污染 atime (需 owner/CAP_FOWNER,
 // 非 owner 时降级普通读)。O_NOFOLLOW: 不跟随末段符号链接 (基线对的是真文件)。
-func md5File(path string) (string, error) {
+func digestFile(path, algo string) (string, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOATIME|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err == unix.EPERM { // 非 owner 不能 O_NOATIME, 降级 (代价: atime 会变)
 		chainlog.Note("baseline.noatime", "BASELINE", chainlog.Miss,
@@ -27,7 +30,12 @@ func md5File(path string) (string, error) {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	h := md5.New()
+	var h hash.Hash
+	if algo == "sha256" {
+		h = sha256.New()
+	} else {
+		h = md5.New()
+	}
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}

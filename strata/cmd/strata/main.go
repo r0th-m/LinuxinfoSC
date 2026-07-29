@@ -44,6 +44,7 @@ const usage = `Strata — Linux/macOS DFIR (采集/分析/输出三段分离, �
 
 分析器(干净机, 离线, 可重跑):
   analyze <evidence-dir>          吃证据包出 verdict.json + timeline.jsonl
+                                  (--ruleset <path> 用外置规则集 JSON 覆盖内嵌默认)
   hunt <evidence-dir> "<query>"   对证据包内 L0 索引做 SQL 风格狩猎
 
 输出器:
@@ -447,8 +448,21 @@ func runExport(args []string) {
 // splitDirAndFlags — 把 args 拆成 (位置参数, flags)
 // 位置参数仅识别"已存在的文件/目录路径"; 其余全归 flags
 // (避免误把 "--format all" 的 "all" 当成位置参数)
+// 带值 flag 的下一个 token 一律归 flags — 即使它是已存在路径
+// (--ruleset/--output 的值本就指向存在的文件, 不能吞成位置参数)
 func splitDirAndFlags(args []string) (pos, flags []string) {
+	valueNext := false
 	for _, a := range args {
+		if valueNext {
+			flags = append(flags, a)
+			valueNext = false
+			continue
+		}
+		if valueFlags[a] {
+			flags = append(flags, a)
+			valueNext = true
+			continue
+		}
 		if _, err := os.Stat(a); err == nil {
 			pos = append(pos, a)
 		} else {
@@ -456,6 +470,15 @@ func splitDirAndFlags(args []string) (pos, flags []string) {
 		}
 	}
 	return
+}
+
+// valueFlags — 带子命令里"带值 flag"的全集 (含单横线形式)
+var valueFlags = map[string]bool{
+	"--output": true, "-output": true,
+	"--window": true, "-window": true,
+	"--max-events": true, "-max-events": true,
+	"--ruleset": true, "-ruleset": true,
+	"--format": true, "-format": true,
 }
 
 func runHunt(args []string) {

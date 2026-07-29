@@ -14,21 +14,15 @@ import (
 // 规则: 爆破 (同源多次失败) / 爆破后成功 (失败源又登录成功) / root 远程直登。
 // 降噪: 本地登录不报 (IsRemoteSource 过滤); 失败需达阈值才算爆破 (偶发失败不报)。
 //
-// 爆破分层 (按绝对失败次数 —— 攻击语义, 与机器画像无关):
-//   - 同源 >= 200 次: 逐条 high (高强度定向攻击, 每条可审)
-//   - 同源 5-199 次长尾: 聚合为一条 login-bfsummary 低档 finding
+// 爆破分层阈值来自规则集 (rs.LoginBF, 见 ruleset/baseline.json):
+//   - 同源 >= high_fail (默认 200) 次: 逐条 high (高强度定向攻击, 每条可审)
+//   - 同源 min_fail..high_fail-1 (默认 5-199) 次长尾: 聚合为一条 login-bfsummary 低档
 //     (互联网背景扫描噪声, 一源一条不可审; 聚合内保留总源数/总失败数/Top10 源/Top 用户)
 //
 // root 远程直登与 sshd 配置对账 (互为因果, 不重复报):
 //   - PermitRootLogin=yes: 配置允许的必然行为 → 全部聚合为一条 low
 //   - PermitRootLogin=no: 配置禁止却发生 → 逐条 high (配置未生效/被绕过)
 //   - 配置未知 (未采到): 保持逐条 medium (保守)
-
-const (
-	bruteforceThreshold = 5   // 同源失败 >= 此值算疑似爆破
-	bruteforcePerSrcHigh = 200 // 同源失败 >= 此值保持逐条 high
-	bfSummaryTopN       = 10  // 聚合 finding 里列 TopN 源/用户
-)
 
 // failAgg — 单源失败聚合 (含时间锚点)
 type failAgg struct {
@@ -49,7 +43,7 @@ func (a *failAgg) add(e loginhist.LoginEvent) {
 	}
 }
 
-func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig) []Finding {
+func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig, rs *RuleSet) []Finding {
 	if r == nil {
 		return nil
 	}
@@ -77,11 +71,11 @@ func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig) []Finding {
 		a.add(e)
 	}
 
-	// 规则: 爆破 / 爆破后成功 —— 分层: >=200 逐条, 5-199 进长尾聚合
-	var tail []string // 长尾源 (5-199 次)
+	// 规则: 爆破 / 爆破后成功 —— 分层: >=high_fail 逐条, min_fail..high_fail-1 进长尾聚合
+	var tail []string // 长尾源 (min_fail..high_fail-1 次)
 	for _, src := range sortedKeys(failBySrc) {
 		a := failBySrc[src]
-		if a.count < bruteforceThreshold {
+		if a.count < rs.LoginBF.MinFail {
 			continue
 		}
 		users := sortedCountKeys(a.users)
@@ -93,7 +87,7 @@ func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig) []Finding {
 				"bruteforce-success", a.first, a.last))
 			continue
 		}
-		if a.count >= bruteforcePerSrcHigh {
+		if a.count >= rs.LoginBF.HighFail {
 			out = append(out, mkLogin("login-bf", src, 15, ConfHigh,
 				fmt.Sprintf("疑似爆破: 源 %s 失败登录 %d 次", src, a.count),
 				fmt.Sprintf("失败 %d 次, 尝试用户: %v", a.count, users),
@@ -102,7 +96,7 @@ func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig) []Finding {
 		}
 		tail = append(tail, src)
 	}
-	if f, ok := summarizeBruteforceTail(tail, failBySrc); ok {
+	if f, ok := summarizeBruteforceTail(tail, failBySrc, rs); ok {
 		out = append(out, f)
 	}
 
@@ -171,9 +165,9 @@ func scoreLoginHist(r *loginhist.Report, sshd *volatile.SSHDConfig) []Finding {
 	return out
 }
 
-// summarizeBruteforceTail — 长尾爆破源 (5-199 次) 聚合为一条 finding
-// detail 保留可审信息: 总源数/总失败数/Top10 源+次数/Top 用户
-func summarizeBruteforceTail(tail []string, failBySrc map[string]*failAgg) (Finding, bool) {
+// summarizeBruteforceTail — 长尾爆破源 (min_fail..high_fail-1 次) 聚合为一条 finding
+// detail 保留可审信息: 总源数/总失败数/TopN 源+次数/Top 用户
+func summarizeBruteforceTail(tail []string, failBySrc map[string]*failAgg, rs *RuleSet) (Finding, bool) {
 	if len(tail) == 0 {
 		return Finding{}, false
 	}
@@ -201,21 +195,22 @@ func summarizeBruteforceTail(tail []string, failBySrc map[string]*failAgg) (Find
 		for u, n := range a.users {
 			userCount[u] += n
 		}
-		if i < bfSummaryTopN {
+		if i < rs.LoginBF.SummaryTopN {
 			topSrc = append(topSrc, fmt.Sprintf("%s=%d", src, a.count))
 		}
 	}
 	var topUser []string
 	for i, u := range sortedCountKeys(userCount) {
-		if i >= bfSummaryTopN {
+		if i >= rs.LoginBF.SummaryTopN {
 			break
 		}
 		topUser = append(topUser, fmt.Sprintf("%s=%d", u, userCount[u]))
 	}
 	return mkLogin("login-bfsummary", fmt.Sprintf("%dsrc/%dfail", len(tail), total), 5, ConfMedium,
-		fmt.Sprintf("爆破长尾聚合: %d 个源共失败 %d 次 (单源 5-%d 次, 背景扫描噪声)", len(tail), total, bruteforcePerSrcHigh-1),
+		fmt.Sprintf("爆破长尾聚合: %d 个源共失败 %d 次 (单源 %d-%d 次, 背景扫描噪声)",
+			len(tail), total, rs.LoginBF.MinFail, rs.LoginBF.HighFail-1),
 		fmt.Sprintf("总源数 %d, 总失败 %d | Top%d 源: %s | Top 用户: %s",
-			len(tail), total, bfSummaryTopN, strings.Join(topSrc, ", "), strings.Join(topUser, ", ")),
+			len(tail), total, rs.LoginBF.SummaryTopN, strings.Join(topSrc, ", "), strings.Join(topUser, ", ")),
 		"bruteforce", first, last), true
 }
 

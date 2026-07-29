@@ -11,18 +11,21 @@ import (
 	"strata/internal/collector/volatile"
 )
 
-// RuleSetID — 规则集版本标识, 改规则后递增, 让 verdict 留痕
-const RuleSetID = "v1.4-baseline"
-
-// Run — 主入口: 吃 Bundle, 出 Verdict
+// Run — 主入口(内嵌默认规则集): 吃 Bundle, 出 Verdict
 func Run(b *evidence.Bundle) *Verdict {
+	return RunWith(b, DefaultRuleSet())
+}
+
+// RunWith — 指定规则集的主入口; Verdict.RuleSetID 取自 rs.ID,
+// 如实留痕实际所用规则集版本 ("同包不同规则重跑" 可辨)
+func RunWith(b *evidence.Bundle, rs *RuleSet) *Verdict {
 	v := &Verdict{
 		BundleDir:   b.Dir,
 		BundleHost:  b.Manifest.Host,
 		BundlePhase: b.Manifest.Phase,
 		BundleEnded: b.Manifest.EndedUTC,
 		IntegrityOK: b.IntegrityOK,
-		RuleSetID:   RuleSetID,
+		RuleSetID:   rs.ID,
 	}
 
 	if b.Volatile != nil {
@@ -48,14 +51,16 @@ func Run(b *evidence.Bundle) *Verdict {
 		if b.Volatile != nil {
 			sshd = b.Volatile.Persistence.SSHDConfig
 		}
-		v.Findings = append(v.Findings, scoreLoginHist(b.LoginHist, sshd)...)
+		v.Findings = append(v.Findings, scoreLoginHist(b.LoginHist, sshd, rs)...)
 	}
 	// P1-A: 完整性基线
 	if b.Baseline != nil {
 		v.Findings = append(v.Findings, scoreBaseline(b.Baseline)...)
 	}
 
-	applySuppress(v.Findings, b)
+	if rs.Suppression.Enabled {
+		applySuppress(v.Findings, b)
+	}
 	v.Stats = summarize(v.Findings)
 	return v
 }

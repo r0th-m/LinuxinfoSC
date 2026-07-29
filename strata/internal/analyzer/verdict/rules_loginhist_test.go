@@ -28,7 +28,7 @@ func TestScoreLoginHist_Hits(t *testing.T) {
 			return f
 		}(),
 	}
-	tags := tagSet(scoreLoginHist(r, nil))
+	tags := tagSet(scoreLoginHist(r, nil, DefaultRuleSet()))
 
 	for _, want := range []string{"bruteforce", "bruteforce-success", "root-remote-login"} {
 		if _, ok := tags[want]; !ok {
@@ -54,7 +54,7 @@ func TestScoreLoginHist_CleanNoNoise(t *testing.T) {
 			{User: "deploy", Host: "192.168.1.9", TimeNs: 150}, // 同源仅 1 次失败, 未达阈值
 		},
 	}
-	if fs := scoreLoginHist(r, nil); len(fs) != 0 {
+	if fs := scoreLoginHist(r, nil, DefaultRuleSet()); len(fs) != 0 {
 		t.Errorf("纯净应零 finding, 实得 %d: %+v", len(fs), fs)
 	}
 }
@@ -75,7 +75,7 @@ func TestScoreLoginHist_TieredAggregation(t *testing.T) {
 			failed = append(failed, loginhist.LoginEvent{User: "admin", Host: spec.host, TimeNs: int64(2000 + i)})
 		}
 	}
-	fs := scoreLoginHist(&loginhist.Report{Failed: failed}, nil)
+	fs := scoreLoginHist(&loginhist.Report{Failed: failed}, nil, DefaultRuleSet())
 
 	var perSrc, summary []Finding
 	for _, f := range fs {
@@ -124,7 +124,7 @@ func TestScoreLoginHist_RootRemoteConfig(t *testing.T) {
 
 	// 分支①: 配置允许 → 一条 low 聚合
 	yes := &volatile.SSHDConfig{Path: "/etc/ssh/sshd_config", PermitRootLogin: "yes"}
-	fs := scoreLoginHist(mkReport(), yes)
+	fs := scoreLoginHist(mkReport(), yes, DefaultRuleSet())
 	if len(fs) != 1 {
 		t.Fatalf("PermitRootLogin=yes 应聚合为一条, 实得 %d", len(fs))
 	}
@@ -137,7 +137,7 @@ func TestScoreLoginHist_RootRemoteConfig(t *testing.T) {
 
 	// 分支②: 配置禁止却发生 → 逐条 high
 	no := &volatile.SSHDConfig{Path: "/etc/ssh/sshd_config", PermitRootLogin: "no"}
-	fs = scoreLoginHist(mkReport(), no)
+	fs = scoreLoginHist(mkReport(), no, DefaultRuleSet())
 	if len(fs) != 2 {
 		t.Fatalf("PermitRootLogin=no 应逐条, 实得 %d", len(fs))
 	}
@@ -148,7 +148,7 @@ func TestScoreLoginHist_RootRemoteConfig(t *testing.T) {
 	}
 
 	// 分支③: 配置未知 (未采到) → 逐条 medium (保守)
-	fs = scoreLoginHist(mkReport(), nil)
+	fs = scoreLoginHist(mkReport(), nil, DefaultRuleSet())
 	if len(fs) != 2 || fs[0].Severity != SevMedium {
 		t.Errorf("配置未知应逐条 medium, 实得 %d 条 sev=%s", len(fs), fs[0].Severity)
 	}
@@ -163,7 +163,7 @@ func TestFindingKind_Stable(t *testing.T) {
 		}
 		return &loginhist.Report{Failed: failed}
 	}
-	a, b := scoreLoginHist(mk(), nil), scoreLoginHist(mk(), nil)
+	a, b := scoreLoginHist(mk(), nil, DefaultRuleSet()), scoreLoginHist(mk(), nil, DefaultRuleSet())
 	if len(a) != len(b) {
 		t.Fatalf("两次研判条数不同: %d vs %d", len(a), len(b))
 	}

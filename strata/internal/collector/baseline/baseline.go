@@ -20,14 +20,24 @@ func CollectFrom(baseDir string, dirs []string) *Report {
 	switch {
 	case isDir(dpkgInfo):
 		r.PkgSystem = "dpkg"
-		baseline := parseDpkgMd5sums(dpkgInfo)
+		baseline, npkg := parseDpkgMd5sums(dpkgInfo)
+		r.Packages = npkg
 		if len(baseline) == 0 {
 			r.Errors = append(r.Errors, "dpkg md5sums 基线为空 (无权限或无 .md5sums 文件)")
 		}
 		verifyAgainst(baseDir, baseline, dirs, r)
 	case isDir(rpmDB):
 		r.PkgSystem = "rpm"
-		r.Errors = append(r.Errors, "rpm 基线对比暂未实现 (rpm 数据库非文本, 留后续)")
+		baseline, npkg, err := parseRpmBaseline(rpmDB)
+		r.Packages = npkg
+		if err != nil {
+			r.Errors = append(r.Errors, "rpm 基线读取失败: "+err.Error())
+			break
+		}
+		if len(baseline) == 0 {
+			r.Errors = append(r.Errors, "rpmdb 文件清单基线为空 (无权限/库损坏/摘要算法不支持)")
+		}
+		verifyAgainst(baseDir, baseline, dirs, r)
 	default:
 		r.PkgSystem = "unknown"
 		r.Errors = append(r.Errors, "未识别包管理器 (无 dpkg/rpm), 跳过基线对比")
@@ -37,12 +47,14 @@ func CollectFrom(baseDir string, dirs []string) *Report {
 	return r
 }
 
-// parseDpkgMd5sums — 解析 /var/lib/dpkg/info/*.md5sums 为 path(绝对) -> md5
-func parseDpkgMd5sums(infoDir string) map[string]string {
-	m := map[string]string{}
+// parseDpkgMd5sums — 解析 /var/lib/dpkg/info/*.md5sums 为 path(绝对) -> 期望 md5
+// 返回 (基线, 包记录数=有 .md5sums 的包数)
+func parseDpkgMd5sums(infoDir string) (map[string]expectation, int) {
+	m := map[string]expectation{}
+	npkg := 0
 	entries, err := os.ReadDir(infoDir)
 	if err != nil {
-		return m
+		return m, 0
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md5sums") {
@@ -52,6 +64,7 @@ func parseDpkgMd5sums(infoDir string) map[string]string {
 		if err != nil {
 			continue
 		}
+		npkg++
 		for _, line := range strings.Split(string(data), "\n") {
 			// 格式: "<32位md5><空格(s)><相对路径>" (path 无前导 /; 标准为 2 空格)
 			if len(line) < 34 || line[32] != ' ' {
@@ -62,20 +75,20 @@ func parseDpkgMd5sums(infoDir string) map[string]string {
 			if rel == "" {
 				continue
 			}
-			m["/"+rel] = md5
+			m["/"+rel] = expectation{digest: md5, algo: "md5"}
 		}
 	}
-	return m
+	return m, npkg
 }
 
-// verifyAgainst — 对 baseline 中落在 dirs 内的文件算实际 md5 比对
-func verifyAgainst(baseDir string, baseline map[string]string, dirs []string, r *Report) {
-	for path, expMD5 := range baseline {
+// verifyAgainst — 对 baseline 中落在 dirs 内的文件算实际摘要比对
+func verifyAgainst(baseDir string, baseline map[string]expectation, dirs []string, r *Report) {
+	for path, exp := range baseline {
 		if !inDirs(path, dirs) {
 			continue
 		}
 		full := filepath.Join(baseDir, path)
-		actual, err := md5File(full)
+		actual, err := digestFile(full, exp.algo)
 		if err != nil {
 			if os.IsNotExist(err) {
 				r.Missing = append(r.Missing, path)
@@ -83,8 +96,12 @@ func verifyAgainst(baseDir string, baseline map[string]string, dirs []string, r 
 			continue // 权限/符号链接等静默跳过
 		}
 		r.Checked++
-		if actual != expMD5 {
-			r.Tampered = append(r.Tampered, TamperedFile{Path: path, ExpectedMD5: expMD5, ActualMD5: actual})
+		if actual != exp.digest {
+			tf := TamperedFile{Path: path, ExpectedMD5: exp.digest, ActualMD5: actual}
+			if exp.algo != "md5" {
+				tf.DigestAlgo = exp.algo
+			}
+			r.Tampered = append(r.Tampered, tf)
 		} else {
 			r.Verified = append(r.Verified, path)
 		}
