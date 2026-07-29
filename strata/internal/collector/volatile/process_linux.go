@@ -91,7 +91,7 @@ func readOneProc(pid int, envKeys map[string]struct{}) (*Process, error) {
 	if data, err := os.ReadFile(base + "/loginuid"); err == nil {
 		s := strings.TrimSpace(string(data))
 		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-			p.LoginUID = v
+			p.LoginUID = normalizeLoginUID(v) // 哨兵 2^32-1 归一为 -1
 		}
 	}
 

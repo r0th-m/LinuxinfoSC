@@ -155,10 +155,11 @@ func scoreAuthKeys(r *accounts.Report) []Finding {
 	return out
 }
 
-// mkAcct — 构造一条账号 finding (统一 Subject/Severity/Evidence)
+// mkAcct — 构造一条账号 finding (统一 Subject/Severity/Evidence; kind 即稳定规则名)
 func mkAcct(kind, key string, score int, conf Confidence, title, detail, tag string) Finding {
 	return Finding{
 		ID:         makeID(kind, 0, key),
+		Kind:       kind,
 		Subject:    SubjAccount,
 		Target:     key,
 		Title:      title,

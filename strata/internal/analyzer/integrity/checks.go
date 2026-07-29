@@ -41,6 +41,7 @@ func checkPID1(snap *volatile.Snapshot) []verdict.Finding {
 		if p.Comm != "systemd" && p.Comm != "init" && !strings.HasPrefix(p.Comm, "init") {
 			return []verdict.Finding{{
 				ID:         "integ-pid1-" + p.Comm,
+				Kind:       "integ-pid1",
 				Subject:    verdict.SubjProcess,
 				Target:     fmt.Sprintf("pid=1 comm=%s", p.Comm),
 				Title:      "PID 1 不是 systemd/init (可能容器或异常)",
@@ -82,6 +83,7 @@ func checkOrphanPPID(snap *volatile.Snapshot) []verdict.Finding {
 	}
 	return []verdict.Finding{{
 		ID:         fmt.Sprintf("integ-orphans-%d", orphans),
+		Kind:       "integ-orphan-ppid",
 		Subject:    verdict.SubjHost,
 		Target:     "process-tree",
 		Title:      fmt.Sprintf("异常多的孤儿进程 (%d 个 PPID 不存在; 可能 PID 隐藏)", orphans),
@@ -101,8 +103,18 @@ func checkExeVsCmdline(snap *volatile.Snapshot) []verdict.Finding {
 		if p.Exe == "" || len(p.Cmdline) == 0 {
 			continue
 		}
+		// POSIX 通用惯例, 不算 masquerade (对着惯例写, 不对样本写):
+		argv0 := p.Cmdline[0]
+		// ① 登录 shell: login(1)/sshd 派生会话时 argv[0] 加 "-" 前缀 (如 "-bash")
+		if strings.HasPrefix(argv0, "-") {
+			continue
+		}
+		// ② sshd 会话进程: OpenSSH 固定把 argv[0] 改写为 "sshd: <user>@<tty>" 形态
+		if strings.HasPrefix(argv0, "sshd: ") && strings.Contains(argv0, "@") {
+			continue
+		}
 		exeBase := lastComponent(p.Exe)
-		argBase := lastComponent(p.Cmdline[0])
+		argBase := lastComponent(argv0)
 		if exeBase == "" || argBase == "" {
 			continue
 		}
@@ -114,6 +126,7 @@ func checkExeVsCmdline(snap *volatile.Snapshot) []verdict.Finding {
 		if exeBase != argBase && !strings.HasPrefix(argBase, exeBase) && !strings.HasPrefix(exeBase, argBase) {
 			out = append(out, verdict.Finding{
 				ID:         fmt.Sprintf("integ-masq-%d", p.PID),
+				Kind:       "integ-masq",
 				Subject:    verdict.SubjProcess,
 				Target:     fmt.Sprintf("pid=%d comm=%s", p.PID, p.Comm),
 				Title:      "进程伪装 (argv[0] 与 exe basename 不一致)",
@@ -147,6 +160,7 @@ func checkListenInodeReverse(snap *volatile.Snapshot) []verdict.Finding {
 	}
 	return []verdict.Finding{{
 		ID:         fmt.Sprintf("integ-listen-orphan-%d", orphan),
+		Kind:       "integ-listen-orphan",
 		Subject:    verdict.SubjHost,
 		Target:     "network-listeners",
 		Title:      fmt.Sprintf("%d/%d 个 LISTEN 无属主进程 (可能 PID 隐藏 或 非 root 采集)", orphan, listen),

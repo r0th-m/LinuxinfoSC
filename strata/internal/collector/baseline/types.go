@@ -24,6 +24,7 @@ type Report struct {
 	PkgSystem    string         `json:"pkg_system"`              // dpkg / rpm / unknown
 	CheckedDirs  []string       `json:"checked_dirs"`            // 实际校验的目录
 	Checked      int            `json:"checked"`                 // 校验文件数
+	Verified     []string       `json:"verified,omitempty"`      // 包登记且 md5 复核一致 (供 verdict 抑制结构性 FP)
 	Tampered     []TamperedFile `json:"tampered"`                // md5 不匹配 (篡改/替换)
 	Missing      []string       `json:"missing,omitempty"`       // 基线声明但文件丢失
 	DevAnomalies []string       `json:"dev_anomalies,omitempty"` // /dev 下的普通文件 (rootkit 常藏)

@@ -44,7 +44,12 @@ const (
 
 // Finding — 一条研判结论
 type Finding struct {
-	ID           string      `json:"id"` // 稳定 ID(便于跨次比对)
+	ID string `json:"id"` // 稳定 ID(便于跨次比对)
+	// Kind — 语义化稳定分类 (如 login-bf / proc-loginuid / file-suid)。
+	// 这是规则集属性, 不是机器属性: 同一规则在任何机器/案件上产出同一 kind,
+	// 严禁嵌入 host/路径/PID/时间等机器特征 — 跨包比对与 AI 消费只认 kind。
+	// 命名约定: <域>-<规则名>, 全小写连字符 (域: proc/conn/pers/host/file/integ/acct/login/kmod)。
+	Kind         string      `json:"kind"`
 	Subject      SubjectKind `json:"subject"`
 	Target       string      `json:"target"` // path/pid/inode 等
 	Title        string      `json:"title"`
@@ -55,6 +60,9 @@ type Finding struct {
 	Suppressed   bool        `json:"suppressed,omitempty"`
 	SuppressedBy string      `json:"suppressed_by,omitempty"`
 	Tags         []string    `json:"tags,omitempty"`
+	// 证据时间锚点 (RFC3339; 源自采集侧时间戳如 LoginEvent.TimeNs, 零采集成本)
+	FirstSeen string `json:"first_seen,omitempty"`
+	LastSeen  string `json:"last_seen,omitempty"`
 }
 
 // Evidence — 单条证据(指向证据包内某条原始数据)

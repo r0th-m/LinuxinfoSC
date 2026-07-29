@@ -31,6 +31,7 @@ func scoreOrphanExes(b *evidence.Bundle) []Finding {
 		}}
 		f := Finding{
 			ID:         makeID("orphan_exe", e.PID, e.OrigPath),
+			Kind:       "proc-orphan-exe",
 			Subject:    SubjProcess,
 			Target:     fmt.Sprintf("pid=%d %s", e.PID, e.Comm),
 			Title:      "活进程的磁盘文件已被删除 (典型攻击者擦痕)",
@@ -62,6 +63,7 @@ func scoreKmod(b *evidence.Bundle) []Finding {
 		}
 		f := Finding{
 			ID:         makeID("kmod_inconsistent", 0, strings.Join(b.Kmod.ProcOnly, "_")+strings.Join(b.Kmod.SysOnly, "_")),
+			Kind:       "kmod-listing-inconsistent",
 			Subject:    SubjHost,
 			Target:     "kernel modules",
 			Title:      "内核模块三视角列表不一致 (强 rootkit 信号)",
@@ -88,6 +90,7 @@ func scoreKmod(b *evidence.Bundle) []Finding {
 			}
 			f := Finding{
 				ID:         makeID("kmod_unknown_disk", 0, m.Name),
+				Kind:       "kmod-unknown-on-disk",
 				Subject:    SubjHost,
 				Target:     "module=" + m.Name,
 				Title:      "内核模块已加载但磁盘上找不到 .ko 文件",
@@ -106,6 +109,7 @@ func scoreKmod(b *evidence.Bundle) []Finding {
 		if hasUnsignedTaint(m) {
 			f := Finding{
 				ID:         makeID("kmod_taint", 0, m.Name),
+				Kind:       "kmod-taint-unsigned",
 				Subject:    SubjHost,
 				Target:     "module=" + m.Name,
 				Title:      "内核模块未签名 / 外部编译 (taint 标记)",
@@ -164,6 +168,7 @@ func scoreSocketQueue(b *evidence.Bundle) []Finding {
 		f := Finding{
 			ID: makeID("sock_queue", c.PID, fmt.Sprintf("%s:%d->%s:%d",
 				c.LocalAddr, c.LocalPort, c.RemoteAddr, c.RemotePort)),
+			Kind:       "conn-socket-high-queue",
 			Subject:    SubjConnection,
 			Target:     fmt.Sprintf("%s %s:%d→%s:%d", c.Proto, c.LocalAddr, c.LocalPort, c.RemoteAddr, c.RemotePort),
 			Title:      "网络连接队列异常大 (待发或待收数据 > 10KB)",

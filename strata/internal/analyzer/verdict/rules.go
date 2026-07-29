@@ -42,16 +42,20 @@ func Run(b *evidence.Bundle) *Verdict {
 	if b.Accounts != nil {
 		v.Findings = append(v.Findings, scoreAccounts(b.Accounts)...)
 	}
-	// P0-B: 登录历史
+	// P0-B: 登录历史 (rootremote 需对账 sshd 配置, 故传入)
 	if b.LoginHist != nil {
-		v.Findings = append(v.Findings, scoreLoginHist(b.LoginHist)...)
+		var sshd *volatile.SSHDConfig
+		if b.Volatile != nil {
+			sshd = b.Volatile.Persistence.SSHDConfig
+		}
+		v.Findings = append(v.Findings, scoreLoginHist(b.LoginHist, sshd)...)
 	}
 	// P1-A: 完整性基线
 	if b.Baseline != nil {
 		v.Findings = append(v.Findings, scoreBaseline(b.Baseline)...)
 	}
 
-	applySuppress(v.Findings, b.Volatile)
+	applySuppress(v.Findings, b)
 	v.Stats = summarize(v.Findings)
 	return v
 }
@@ -114,7 +118,8 @@ func scoreProcesses(snap *volatile.Snapshot) []Finding {
 				tags = append(tags, "webdaemon-spawned-shell")
 			}
 		}
-		if p.UID == 0 && p.LoginUID > 0 && p.LoginUID != int64(p.UID) {
+		if p.UID == 0 && p.LoginUID > 0 && p.LoginUID != volatile.LoginUIDUnset && p.LoginUID != int64(p.UID) {
+			// LoginUIDUnset 判空: 旧版采集器未归一的证据包里哨兵仍是 2^32-1 (内核常量), 不当 mismatch
 			score += 5
 			ev = append(ev, Evidence{Source: "volatile.json", Locator: "pid=" + itoa(p.PID),
 				Detail: fmt.Sprintf("euid=0 but loginuid=%d", p.LoginUID)})
@@ -126,6 +131,7 @@ func scoreProcesses(snap *volatile.Snapshot) []Finding {
 		}
 		out = append(out, Finding{
 			ID:         makeID("proc", p.PID, p.Exe),
+			Kind:       kindFromTags(procKindByTag, tags),
 			Subject:    SubjProcess,
 			Target:     fmt.Sprintf("pid=%d comm=%s", p.PID, p.Comm),
 			Title:      describeProcessFinding(tags),
@@ -137,6 +143,36 @@ func scoreProcesses(snap *volatile.Snapshot) []Finding {
 		})
 	}
 	return out
+}
+
+// procKindByTag — 进程类主 tag → 稳定 kind (与 describeProcessFinding 同一优先级)
+// kind 是规则集属性: 只由"哪条规则命中"决定, 与机器/路径/时间无关
+var procKindByTag = []struct{ tag, kind string }{
+	{"webdaemon-spawned-shell", "proc-webdaemon-shell"},
+	{"reverse-shell", "proc-reverse-shell"},
+	{"curl-pipe-sh", "proc-curl-pipe-sh"},
+	{"ld-preload-set", "proc-ld-preload"},
+	{"suspicious-maps", "proc-suspicious-maps"},
+	{"exe-in-temp", "proc-exe-in-temp"},
+	{"exe-deleted", "proc-exe-deleted"},
+	{"loginuid-mismatch", "proc-loginuid"},
+}
+
+// kindFromTags — 按优先级表取第一个命中的 tag 对应的 kind; 无命中回退域前缀
+func kindFromTags(table []struct{ tag, kind string }, tags []string) string {
+	set := map[string]bool{}
+	for _, t := range tags {
+		set[t] = true
+	}
+	for _, e := range table {
+		if set[e.tag] {
+			return e.kind
+		}
+	}
+	if len(tags) > 0 {
+		return tags[0]
+	}
+	return "unknown"
 }
 
 func describeProcessFinding(tags []string) string {
@@ -211,6 +247,7 @@ func scoreConnections(snap *volatile.Snapshot) []Finding {
 		}
 		out = append(out, Finding{
 			ID:         makeID("conn", int(c.Inode), c.LocalAddr+":"+itoa(c.LocalPort)),
+			Kind:       "conn-" + tags[0],
 			Subject:    SubjConnection,
 			Target:     fmt.Sprintf("%s %s:%d->%s:%d", c.Proto, c.LocalAddr, c.LocalPort, c.RemoteAddr, c.RemotePort),
 			Title:      "可疑网络连接: " + strings.Join(tags, ","),
@@ -232,6 +269,7 @@ func scorePersistence(snap *volatile.Snapshot) []Finding {
 	if p.LdSoPreload != "" {
 		out = append(out, Finding{
 			ID:         makeID("pers-ldso", 0, p.LdSoPreload),
+			Kind:       "pers-ldso-preload",
 			Subject:    SubjPersistence,
 			Target:     "/etc/ld.so.preload",
 			Title:      "系统级 LD_PRELOAD 劫持",
@@ -246,6 +284,7 @@ func scorePersistence(snap *volatile.Snapshot) []Finding {
 		if inTempPath(extractExecBin(u.ExecStart)) {
 			out = append(out, Finding{
 				ID:         makeID("pers-svc", 0, u.Path),
+				Kind:       "pers-systemd-temp",
 				Subject:    SubjPersistence,
 				Target:     u.Path,
 				Title:      "systemd 服务 ExecStart 在临时目录",
@@ -265,6 +304,7 @@ func scorePersistence(snap *volatile.Snapshot) []Finding {
 					strings.Contains(low, "|bash") || strings.Contains(low, "| bash"))) {
 			out = append(out, Finding{
 				ID:         makeID("pers-cron", 0, c.Source+c.Line),
+				Kind:       "pers-cron-cmd",
 				Subject:    SubjPersistence,
 				Target:     c.Source,
 				Title:      "cron 含可疑命令",
@@ -280,6 +320,7 @@ func scorePersistence(snap *volatile.Snapshot) []Finding {
 		if strings.Contains(k.Line, "command=") {
 			out = append(out, Finding{
 				ID:         makeID("pers-sshcmd", 0, k.User+k.Line),
+				Kind:       "pers-ssh-forced-command",
 				Subject:    SubjPersistence,
 				Target:     k.Path,
 				Title:      "authorized_keys 含 command= 强制命令",
@@ -294,6 +335,7 @@ func scorePersistence(snap *volatile.Snapshot) []Finding {
 	if p.SSHDConfig != nil && strings.EqualFold(p.SSHDConfig.PermitRootLogin, "yes") {
 		out = append(out, Finding{
 			ID:         makeID("pers-sshroot", 0, p.SSHDConfig.Path),
+			Kind:       "pers-sshd-permit-root",
 			Subject:    SubjPersistence,
 			Target:     p.SSHDConfig.Path,
 			Title:      "sshd 允许 root 直接登录",
@@ -324,6 +366,7 @@ func scoreHost(snap *volatile.Snapshot) []Finding {
 		}
 		out = append(out, Finding{
 			ID:         makeID("host-taint", 0, snap.KernelTaint),
+			Kind:       "host-kernel-taint",
 			Subject:    SubjHost,
 			Target:     "/proc/sys/kernel/tainted",
 			Title:      "内核 taint: " + strings.Join(flags, ","),
@@ -379,8 +422,13 @@ func scoreDeepScan(ds *evidence.DeepScanData) []Finding {
 		if len(f.YaraHits) > 0 {
 			conf = ConfHigh
 		}
+		kind := "file-suspicious"
+		if len(tags) > 0 {
+			kind = "file-" + tags[0] // 主原因(triage reason)即规则名, 跨机器稳定
+		}
 		out = append(out, Finding{
 			ID:         makeID("file", 0, f.Path),
+			Kind:       kind,
 			Subject:    SubjFile,
 			Target:     f.Path,
 			Title:      "可疑文件: " + strings.Join(tags, ","),

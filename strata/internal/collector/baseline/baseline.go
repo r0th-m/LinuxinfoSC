@@ -3,6 +3,7 @@ package baseline
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -84,8 +85,12 @@ func verifyAgainst(baseDir string, baseline map[string]string, dirs []string, r 
 		r.Checked++
 		if actual != expMD5 {
 			r.Tampered = append(r.Tampered, TamperedFile{Path: path, ExpectedMD5: expMD5, ActualMD5: actual})
+		} else {
+			r.Verified = append(r.Verified, path)
 		}
 	}
+	// map 遍历序随机, 排序保证 baseline.json 可跨次比对
+	sort.Strings(r.Verified)
 }
 
 // scanDevAnomalies — /dev 顶层的普通文件 (rootkit 常把配置/数据藏 /dev)

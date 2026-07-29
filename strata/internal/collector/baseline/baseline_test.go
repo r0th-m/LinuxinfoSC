@@ -36,6 +36,10 @@ func TestCollectFrom_DpkgTamper(t *testing.T) {
 	if len(r.Tampered) != 1 || r.Tampered[0].Path != "/bin/ps" {
 		t.Errorf("篡改检测错, 期望仅 /bin/ps: %+v", r.Tampered)
 	}
+	// md5 一致的进 Verified (供 verdict 包基线对账抑制), 且排序稳定
+	if len(r.Verified) != 2 || r.Verified[0] != "/bin/ls" || r.Verified[1] != "/usr/bin/find" {
+		t.Errorf("verified 集错, 期望 [/bin/ls /usr/bin/find]: %+v", r.Verified)
+	}
 }
 
 func TestCollectFrom_DevAnomaly(t *testing.T) {

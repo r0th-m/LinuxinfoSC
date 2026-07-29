@@ -20,6 +20,7 @@ func scoreBaseline(r *baseline.Report) []Finding {
 	for _, t := range r.Tampered {
 		out = append(out, Finding{
 			ID:         makeID("integ-tamper", 0, t.Path),
+			Kind:       "file-pkg-tampered",
 			Subject:    SubjFile,
 			Target:     t.Path,
 			Title:      "系统二进制与包基线 md5 不符 (疑似 rootkit 替换)",
@@ -39,6 +40,7 @@ func scoreBaseline(r *baseline.Report) []Finding {
 	for _, p := range r.DevAnomalies {
 		out = append(out, Finding{
 			ID:         makeID("integ-dev", 0, p),
+			Kind:       "file-dev-anomaly",
 			Subject:    SubjFile,
 			Target:     p,
 			Title:      "/dev 下出现普通文件 (设备目录本不该有, rootkit 常藏数据)",

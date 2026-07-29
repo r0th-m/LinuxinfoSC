@@ -24,7 +24,7 @@ type Process struct {
 	PPID      int               `json:"ppid"`
 	UID       uint32            `json:"uid"`
 	GID       uint32            `json:"gid"`
-	LoginUID  int64             `json:"login_uid"` // /proc/<pid>/loginuid; -1=未设置
+	LoginUID  int64             `json:"login_uid"` // /proc/<pid>/loginuid; -1=未设置(内核哨兵 2^32-1 已归一, 见 normalizeLoginUID)
 	Comm      string            `json:"comm"`
 	State     string            `json:"state"`
 	StartTime uint64            `json:"start_time"` // jiffies since boot
@@ -145,4 +145,17 @@ var ProcessEnvKeys = []string{
 	"PATH", "SHELL", "USER",
 	"DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
 	"PYTHONPATH", "PERL5LIB", "RUBYLIB", "NODE_PATH",
+}
+
+// LoginUIDUnset — 内核 AUDIT_LOGINUID_UNSET 哨兵: 老内核把 (uid_t)-1 按无符号
+// 打印为 4294967295 (2^32-1), 与 "4294967295 这个真实 UID" 无法区分也无妨 ——
+// 内核常量层面它就是 "未设置"。归一为 -1, 让下游规则只认一种形态。
+const LoginUIDUnset = 4294967295
+
+// normalizeLoginUID — loginuid 哨兵归一 (无 build tag, 供采集端与测试共用)
+func normalizeLoginUID(v int64) int64 {
+	if v == LoginUIDUnset {
+		return -1
+	}
+	return v
 }
