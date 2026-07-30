@@ -18,7 +18,10 @@
 # set -u: 未定义变量即报错(防拼写事故); 不用 set -e: 单点失败绝不中止
 set -u
 
-SCRIPT_VER="1.3"
+SCRIPT_VER="1.4"
+
+# v1.4 增补: 持久化清单加 /etc/ss5 /etc/openvpn /etc/sysconfig(代理/VPN/
+# 隧道类服务配置面; sysconfig 为 RHEL 系目录, deb 系无则 MISS 如实记)
 
 # v1.1 修复: 补 sbin 路径——sshd/iptables/vipw 等在 /usr/sbin|/sbin,
 # deb 系最小 PATH(尤其 sudo 环境)常不含, 致 sshd -T 等探测误报「不存在」
@@ -606,6 +609,12 @@ done
 # /etc/rc*.d/ 逐个复制(glob 展开)
 for p in /etc/rc*.d; do
     [ -e "$p" ] && copy_src "$P" "$p"
+done
+
+# --- 代理/VPN/隧道类服务配置(ss5/openvpn 等持久回连通道) ---
+# /etc/sysconfig 是 RHEL 系服务配置目录(deb 系没有,logmiss 如实记缺口)
+for p in /etc/ss5 /etc/openvpn /etc/sysconfig; do
+    copy_src "$P" "$p"
 done
 
 # --- T1547.006 内核模块持久化 ---

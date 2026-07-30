@@ -27,6 +27,7 @@
 # LinuxSC.sh（bash,零依赖）
 chmod +x linuxsc/LinuxSC.sh && sudo ./linuxsc/LinuxSC.sh [输出目录]
 # 可选: LINUXSC_RPM_VA_ALL=1 追加全量 rpm -Va（分钟级;默认只校 openssh/pam/keyutils 关键包）
+# v1.4: 持久化清单增补 /etc/ss5 /etc/openvpn /etc/sysconfig（代理/VPN/隧道类服务配置面）
 
 # Strata(需 Go 1.22+ 现编)
 cd strata && make build
