@@ -10,9 +10,10 @@ internal/collector/ebpf/bytecode/*.unstripped
 .vscode/
 *.swp
 
-# 证据包/样本(真实机器数据,永不入库)
-evidence*/
-*-evidence/
-Forensic_*/
-LinuxSC_*/
+# 证据包/样本(真实机器数据,永不入库)——仅锚定仓库根目录,
+# 不可写成无锚的 evidence*/:会误伤 strata/internal/analyzer/evidence 等源码包
+/evidence*/
+/*-evidence/
+/Forensic_*/
+/LinuxSC_*/
 *.tar.gz
