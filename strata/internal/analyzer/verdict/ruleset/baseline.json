@@ -1,5 +1,5 @@
 {
-  "ruleset_id": "v1.4-baseline",
+  "ruleset_id": "v1.5-vshell",
   "version": 1,
   "login_bruteforce": {
     "min_fail": 5,

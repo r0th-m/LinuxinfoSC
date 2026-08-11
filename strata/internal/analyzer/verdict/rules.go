@@ -57,6 +57,8 @@ func RunWith(b *evidence.Bundle, rs *RuleSet) *Verdict {
 	if b.Baseline != nil {
 		v.Findings = append(v.Findings, scoreBaseline(b.Baseline)...)
 	}
+	// VShell C2 痕迹 (2026-08-11, 报告沉淀; 内部自守 nil/缺文件)
+	v.Findings = append(v.Findings, scoreVShell(b)...)
 
 	if rs.Suppression.Enabled {
 		applySuppress(v.Findings, b)

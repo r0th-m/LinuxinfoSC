@@ -2,7 +2,7 @@ package verdict
 
 // 规则集外置 ("内容是数据"铁律): 阈值/开关/版本标识全部来自 JSON 文件,
 // 代码只对结构写不对值写。默认内嵌 ruleset/baseline.json (与历史硬编码
-// v1.4-baseline 行为完全一致); analyze --ruleset <path> 用外部文件覆盖,
+// v1.4-baseline 行为完全一致; v1.5-vshell 起含 vshell 六规则)); analyze --ruleset <path> 用外部文件覆盖,
 // verdict.json 的 ruleset_id 如实反映实际所用文件。
 
 import (

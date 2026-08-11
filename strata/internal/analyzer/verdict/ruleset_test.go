@@ -1,7 +1,7 @@
 package verdict
 
 // 规则集外置测试 (ruleset.go):
-//   - 内嵌默认 = 历史硬编码行为 (回归: v1.4-baseline / 5 / 200 / 10 / suppression on)
+//   - 内嵌默认 = 历史硬编码行为 (回归: v1.5-vshell / 5 / 200 / 10 / suppression on)
 //   - 自定义文件覆盖生效 (阈值改变直接影响爆破分层)
 //   - 坏文件报错明确 (坏 JSON / 缺 id / 阈值倒挂)
 
@@ -16,8 +16,8 @@ import (
 
 func TestDefaultRuleSetMatchesHardcoded(t *testing.T) {
 	rs := DefaultRuleSet()
-	if rs.ID != "v1.4-baseline" {
-		t.Fatalf("默认 ruleset_id 应为 v1.4-baseline, 实得 %q", rs.ID)
+	if rs.ID != "v1.5-vshell" {
+		t.Fatalf("默认 ruleset_id 应为 v1.5-vshell, 实得 %q", rs.ID)
 	}
 	if rs.LoginBF.MinFail != 5 || rs.LoginBF.HighFail != 200 || rs.LoginBF.SummaryTopN != 10 {
 		t.Fatalf("默认爆破阈值应为 5/200/10, 实得 %d/%d/%d",
@@ -112,7 +112,7 @@ func TestRunWithRuleSetID(t *testing.T) {
 		t.Fatalf("RuleSetID 应取自规则集, 实得 %q", v.RuleSetID)
 	}
 	// 默认入口回归: Run = 内嵌默认
-	if v2 := Run(&evidence.Bundle{}); v2.RuleSetID != "v1.4-baseline" {
-		t.Fatalf("Run 默认应为 v1.4-baseline, 实得 %q", v2.RuleSetID)
+	if v2 := Run(&evidence.Bundle{}); v2.RuleSetID != "v1.5-vshell" {
+		t.Fatalf("Run 默认应为 v1.5-vshell, 实得 %q", v2.RuleSetID)
 	}
 }
