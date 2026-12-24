@@ -1,0 +1,10 @@
+[package]
+name = "linuxinfosc-sign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+linuxinfosc-core = { path = "../linuxinfosc-core" }
+ed25519-dalek = { version = "2", default-features = true }
+getrandom = "0.2"

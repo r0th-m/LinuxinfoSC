@@ -1,142 +1,204 @@
-# LinuxinfoSC —— Linux 应急响应采集端
+# LinuxInfoSC — Linux 应急响应纯采集器（Rust 静态 musl 版）
 
-> 只取不改，只呈不断。
+> 只取不改，只呈不断。先易失后持久，证据优先，缺口零静默。
 
-**LinuxinfoSC** 是一套面向应急响应（DFIR）的 Linux 主机取证采集工具集，
-采用**双轨制**设计：
+LinuxInfoSC 是与 **WinInfoSC（Rust 版）** 对齐的 Linux 应急响应采集工具：
+在失陷或疑似失陷的 Linux 主机上**只采集原始取证痕迹与客观状态视图**，**不在目标机做威胁定性研判、不跑 YARA、不查杀清理**，同时输出人可读文本、机器可解析的 `manifest.jsonl` / `errors.jsonl` / `summary.json` 和与 Win 版同构的兼容五件套，严格档默认打包 **Zip64 + `custody.json`** 并支持深度哈希校验。
 
-- **Strata**（Go，deep tier）——零信任单二进制，「索引优先 / 按需深采」主力采集器
-- **LinuxSC.sh**（bash，baseline tier）——纯 POSIX bash 零依赖兜底采集器
-
-同一次应急响应中，能跑二进制的环境用 Strata 拿深度，只允许脚本的环境用
-LinuxSC.sh 保底——两条轨产出**统一的监管链契约**，可被取证分析端直接摄取。
+详细参数与 55 个采集器说明见 `USAGE.md`；可执行包与源码构建说明见下方「下载与防篡改校验」及第 5 节。
 
 ---
 
-## 核心设计原则
+## 为什么从 Bash / Go 双轨重构为 Rust
 
-1. **只读取向，证据优先** —— 按易失序采集（先内存态后磁盘态），
-   不改变目标机状态；Strata 采集全程不污染 atime（statx/O_NOATIME）。
-2. **零信任执行** —— Strata 内置 preflight 环境自检
-   （LD_PRELOAD/ld.so.preload 劫持检测、自身哈希留痕），critical 即拒采；
-   全库零 `exec.Command` / 零 `os.Remove`（可 grep 验证）。
-3. **监管链不可断** —— 逐产物 SHA256 固证清单（Ed25519 签名可选）、
-   采集时刻 + IANA 时区锚点、采集足迹、失败命令零静默日志。
-4. **诚实边界** —— 覆盖不到的如实标注「未覆盖」，不硬解析、不猜格式；
-   凭据材料（shadow 哈希、私钥）只取元数据，不取内容。
+旧版 Linux 采集器有两条路线：纯 Bash 脚本（`LinuxSC.sh`）和 Go 写的深度扫描器（`Strata`）。现场实战暴露了几个核心矛盾：
 
-## Strata 设计思路（自包含）
+1. **Bash 路线依赖目标机外部命令，抗不了命令劫持与命令缺失**：传统脚本靠调用 `ps`、`ss`、`netstat`、`lsof`、`ls`、`dpkg`、`rpm` 等命令采集。主机失陷后，攻击者常替换这些二进制或用 `LD_PRELOAD`、别名、`PATH` 注入篡改输出，rootkit 环境下“拿命令看到的系统”本身就可能不可信；而在最小化安装或精简容器里这些命令又常常缺失。
+2. **Go Strata 是一个妥协**：Go 静态单文件解决了部分部署问题，但 Strata 把采集、离线 hunt、YARA 规则模块和威胁打分/triage 塞进了同一个工具——在失陷主机上跑重扫描既增加噪音和性能开销，又违背了应急响应现场“**只采集、不研判**、把定性留给干净分析端”的原则；维护上也与已 Rust 化的 WinInfoSC 架构分叉。
 
-**三段式架构**：采集（失陷机，短时跑完即关）、分析（干净机，离线可反复
-重跑）、输出（报告渲染）严格分离——证据包是不可变输入，新规则可以对
-老证据反复重评。**索引优先 / 按需深采**：全盘只做元数据索引（不读内容），
-triage 分诊判定「值不值得深采」，仅命中项读内容算哈希（实测省约 89% IO）。
-**零信任内核**：不依赖目标机任何组件（直读 /proc + statx/O_NOATIME 不污染
-atime），preflight 先自检环境可信度。
+因此用 Rust 重做 Linux 主线，目标是把 WinInfoSC 已验证的架构原样对齐到 Linux：
 
-**覆盖面**：易失态（进程/网络/持久化/可触发项）→ 已删二进制恢复
-（orphan-exe）→ 内核模块三视角对账 → 账户认证面（passwd/sudoers/
-authorized_keys）→ 登录历史 → 包基线校验（dpkg/rpm 全系）→ 全盘 EFU
-索引 → triage 驱动深采（SHA256+YARA）→ eBPF exec/net 事件流追踪。
+- **零外部命令采集，绕过被劫持的用户态命令**：`collect` 主流程不执行任何外部命令（隔离 worker 也是 exec 程序自身 `__worker`），不经过 shell，不 `dlopen` 目标机共享库。进程、网络、挂载、套接字、模块、包基线、日志和持久化全部通过直接系统调用、`getdents64`、netlink（sock_diag / rtnetlink / audit）和自写纯 Rust 解析器（RPM BDB / SQLite rpmdb / dpkg status / utmp / SQLite 浏览器库只读解析等）完成。不捆绑 BusyBox——BusyBox 最终仍要调用系统 ABI、同样受内核态 rootkit 钩子和执行拦截影响，而纯 syscall 路线既不膨胀体积也不引入第三方二进制信任面。
+- **纯静态 musl 单 ELF，跨发行版直接跑**：`x86_64-unknown-linux-musl` 静态链接，无 `PT_INTERP`、无 `DT_NEEDED` 共享库，不依赖目标机 glibc 新旧版本，一个约 3 MB 的文件拷过去就能跑。
+- **纯采集、不研判**：去掉现场 YARA/打分/威胁结论，只输出原始证据、客观视图与状态分类；用 `--sensitive metadata-only|full` 显式控制 shadow 哈希、SSH 私钥、kubeconfig 等敏感内容的采集边界（默认只记元数据）。
+- **单点失败不拖垮全局，缺口零静默**：每个采集任务默认在独立 worker 子进程执行，支持超时强杀、取消与崩溃隔离；产物严格区分 `collected / partial / skipped / not_applicable / failed` 并带机器可读原因码（如 `CAP_MISSING`、`TIMEOUT`、`LOG_BUDGET`），权限受限或能力缺失如实上报，绝不拿空文件冒充成功。
+- **针对隐藏与对抗环境的多源对账与辅助观测**：`/proc` 直接解析 + PID 区间扫描对账隐藏进程、跨 netns 网络命名空间对账、孤儿可执行文件与已删除打开文件恢复、`inventory.index` L0 元数据索引（同时导出可在 Windows Everything 直接打开的 `.efu`）、`trace` 子命令（tracefs 独立实例追 exec + `AF_PACKET` cBPF 抓 DNS，跑完自清理实例，不依赖 eBPF/BTF 加载权限）、`--offline-root` 离线根目录模式，以及实验性的 ext4 原始目录项只读扫描。
+- **诚实的能力边界（rootkit 对抗）**：纯用户态 syscall 无法保证在内核已被 rootkit 完全控制时看到的 `/proc` 一定真实，因此工具同步提供采集足迹（footprint）、多源交叉视图、内核 `BTF`/`kallsyms`/`version` 元数据（供离线 Volatility 内存取证配合），并保留 `LinuxInfoSC-Legacy.sh` 纯 bash 兜底轨——当 `noexec` 挂载、fapolicyd/IMA/kysec 拦截 ELF 执行时，瘦启动器 `LinuxInfoSC.sh` 会自动切换到脚本兜底。
+- **与 Win 对齐的证据契约与防篡改保管链**：统一 `manifest.jsonl` / `errors.jsonl` / `summary.json`、SHA-256 清单、严格档 Zip64 打包与 `custody.json` 保管链、`verify --deep` 离线校验与可选 Ed25519 签名；`.efu` 兼容 Windows Everything 毫秒级离线检索。
 
-**亮点**：①EFU 兼容索引（分析端检索零适配）；②监管链 = 逐产物 SHA256 +
-Ed25519 签名 + 加载验真拒篡改；③离线研判 verdict 每条结论带证据锚点
-（源文件+定位），暴破分层聚合不告警洪水；④atime 零污染经实测验证；
-⑤单静态二进制 4.6MB 起，CGO 零依赖。
+---
 
-## 双轨能力对比
+## 下载与防篡改校验（MD5 / SHA-256）
 
-| | Strata（Go） | LinuxSC.sh（bash） |
-|---|---|---|
-| 定位 | 主力采集（可跑二进制的环境） | 零依赖兜底（老内核/busybox/禁二进制环境） |
-| 形态 | 单静态二进制（CGO 零依赖），三段式 collect/analyze/report | 纯 POSIX bash 单文件 |
-| 深度 | **eBPF exec/net 追踪**、全盘 EFU 索引（只元数据不读内容）、triage 驱动深采（只命中项读内容，省 ~89% IO）、内存优先（已删二进制恢复）、包基线校验（dpkg/rpm 全系） | 快照采集（/proc、网络、日志、持久化、Rootkit 检测、cBPF 嗅探后门专项、包完整性校验、云代理日志） |
-| 输出 | manifest.json（逐产物 SHA256 + Ed25519 签名 + 时区锚点 + 采集足迹） | 四件套：`_HASH_MANIFEST.txt` + `_COLLECTION_TIME.txt` + `_COLLECT_FOOTPRINT.txt` + `_COLLECT_ERRORS.log` + `_SYMLINKS.txt` |
-| 研判 | 离线 verdict（可重跑）：暴破聚合/伪装/隐藏进程/持久化/账户异常/完整性对账，每条带证据锚点 | 无（纯采集） |
-| 依赖 | Go 1.22+ 编译（部署零依赖）；完整功能需 root | 无（sh + 系统自带命令）；非 root 自动降级 |
+本仓库 git 中保存完整 Rust 源码、构建配置与 Bash 兜底脚本（不包含编译缓存 `target/`）；**编译好的开箱即用包请从 GitHub Releases 页面下载**（Release 附件为 `.tar.gz` 和 `.zip` 两种等价压缩格式，附 `MD5SUMS.txt` 与 `SHA256SUMS.txt`）。
 
-## 采集覆盖（LinuxSC.sh）
-
-- **易失态**：/proc 关键数据（exe/fd 软链、maps 可疑执行段、environ 注入、
-  cmdline/comm/exe 三方比对、deleted/memfd 检测与样本恢复 ≤20MB）
-- **网络**：ss/netstat 双份 + /proc/net 原始留存（隐藏 socket 对比）、
-  conntrack、iptables/nft 规则
-- **持久化**：cron/at/systemd/udev/init.d/profile.d/pam_exec/rc.local/
-  ld.so.preload/modules-load.d/xdg autostart 全清单
-- **日志**：/var/log 关键日志 + journalctl 导出 + last/lastb
-- **账户与 SSH**：passwd/group（shadow 只取元数据）、authorized_keys、
-  sshd_config、ldd 库依赖（Ebury IOC 检测）
-- **Rootkit 专项**：lsmod//proc/modules//sys/module 三源 diff、
-  `packet_recvmsg` 栈检测（**cBPF 嗅探后门**）、bpftool 四项、eBPF 附着、
-  `rpm -Va`/`debsums` 包完整性、debugfs 直读 ld.so.preload
-- **云代理（云 EDR）**：阿里云安全中心/腾讯云镜/华为 HSS/深信服/青藤/安全狗/
-  亚信/MDE/osquery/Wazuh/AWS SSM 等的本地日志与告警数据（P0/P1/P2 分级，
-  单目录 >200MB 防爆包）
-
-## 安全声明
-
-- **采集器本身必须先被信任**：请**从源码现编**（`make build`），
-  不要使用任何来历不明的二进制；克隆后先 `git log` + `git diff` 审计提交历史
-- **隔离运行**：建议 U 盘/只读挂载输出目录；真实失陷机优先在维护窗口或
-  隔离环境操作
-- **preflight 报 critical 不要 `--force`**——那说明目标机环境本身已被劫持，
-  环境比采集更重要
-- **凭据材料原则**：`/etc/shadow` 不复制（只取行数与最近修改时间），
-  私钥/证书只计数不抽取
-- **数据不出机**：采集产物只写你指定的输出目录，无任何对外传输
-
-## 快速开始
-
-### Strata（主力）
+下载后先核对压缩包哈希，再解压使用：
 
 ```bash
-cd strata && make build          # 需 Go 1.22+，产 bin/strata
-sudo ./bin/strata preflight      # 环境可信度自检(强烈建议先跑)
-sudo ./bin/strata collect -o /mnt/usb/evidence     # 完整采集(L2+L0+L1)
-./bin/strata analyze /mnt/usb/evidence             # 离线研判(干净机,可重跑)
-# 可选: Ed25519 签名监管链
-./bin/strata keygen --out mykey
-sudo ./bin/strata collect -o /mnt/usb/evidence --sign-key mykey.priv.pem
+# Linux / macOS
+md5sum -c MD5SUMS.txt
+sha256sum -c SHA256SUMS.txt
+
+# 或单独核对某一个文件
+md5sum LinuxInfoSC_0.1.0_linux_x86_64.tar.gz
+sha256sum LinuxInfoSC_0.1.0_linux_x86_64.tar.gz
 ```
 
-### LinuxSC.sh（兜底）
+```bat
+:: Windows（无需安装任何工具，系统自带 certutil）
+certutil -hashfile LinuxInfoSC_0.1.0_linux_x86_64.tar.gz MD5
+certutil -hashfile LinuxInfoSC_0.1.0_linux_x86_64.tar.gz SHA256
+```
+
+> MD5 方便快速比对，但由于 MD5 在密码学上已不再抗碰撞，**防恶意篡改请以 SHA-256（及包内 `custody.json` / `build-info.json` 的逐文件 SHA-256）为准**。解压后还可运行 `./linuxinfosc verify <证据包.zip> --deep` 校验证据归档自身的闭合并执行 SHA-256 重算。
+
+---
+
+## 1. 三条执行轨（按现场环境自动/手动分流）
+
+| 组件 | 形态 | 适用场景 | 外部命令依赖 |
+|---|---|---|---|
+| `linuxinfosc` | **静态 musl Rust 二进制**（CLI） | 主力采集轨。能跑 ELF 的 x86_64/aarch64 Linux 都优先用它 | **零外部命令执行**（默认任务隔离 worker 是 exec 程序自身 `__worker`），不 `dlopen` 任何目标机 `.so`，不经动态链接器 |
+| `LinuxInfoSC.sh` | POSIX sh 瘦启动器 | 现场双击/命令行首选入口。用 `--version` 实测 ELF 能否在本机启动，失败自动转兜底脚本 | 自身几乎只用 shell 内建 |
+| `LinuxInfoSC-Legacy.sh` | bash ≥4.2 独立兜底脚本 | 极端环境：fapolicyd / IMA / 麒麟 kysec 拦截未签名 ELF、`noexec` 挂载、冷门架构、现场要求逐行审计文本脚本 | **Bash 内建为主**（`printf -v '%(...)T'` 时间、`read` 循环、`[[ =~ ]]`、`$((16#..))` 十六进制解析直读 `/proc` 与 `/proc/net`）；少数做不到的外部命令缺失记 `MISS` 并打 `untrusted_tool_source=true` 标签 |
+
+瘦启动器分流逻辑：
+1. 默认探测同目录 `linuxinfosc` 文件存在并实测 `linuxinfosc --version` 退出码 0；
+2. 失败（不存在、`noexec`、执行管控拦截、去掉了 x 权限、架构不符）时打印原因并转 `LinuxInfoSC-Legacy.sh`；
+3. 传 `--legacy` 或 `/legacy`（或环境变量 `LINUXSC_FORCE_LEGACY=1`）可强制走脚本兜底；
+4. 无参数默认 `collect --profile standard`，带参数原样透传给 Rust CLI 并透传退出码。脚本**不自动 sudo**。
+
+---
+
+## 2. 核心设计原则
+
+1. **纯采集、不研判**：所有 finding/verdict/YARA 判定、SSH/sshd 深度策略比对、内存取证（Volatility 3 / mquire）都放在干净分析机。多源对账（如 `proc_net` 与 `sock_diag` 网络双源、readdir 与数字 PID 直探进程双源）只客观记录 `sources` 来源与原始字段，不贴攻击标签。
+2. **零外部命令、抗用户态劫持**：静态 musl 链接 ELF 没有 `PT_INTERP`，内核直接映射，不读 `/etc/ld.so.preload`、不响应 `LD_PRELOAD`，不依赖目标机 `libc.so.6`。检测到 `LD_PRELOAD`/`ld.so.preload` 非空时作为环境威胁证据写入 `machine/preflight_environment.json` 并告警，**不拒绝采集**（静态采集器本身不受影响，感染 Symbiote 的机器恰恰最该采）。
+3. **易失优先与多源交叉**：`P1` 先抓进程/网络/登录会话/内核 ring buffer（`klogctl READ_ALL` 非破坏读取）等，再跑配置、包基线、日志、持久化，最后跑全盘 L0 元数据索引。网络连接合并 `/proc/net` 与 `NETLINK_SOCK_DIAG` 两个不同内核代码路径来源；进程同时做目录枚举与数值 PID 直探（抗仅 hook readdir 的隐藏）。
+4. **防卡死与超时强隔离**：
+   - 所有文件读取走 `O_NONBLOCK` 打开 + `fstat` 确认 `S_ISREG` 后再恢复正常读模式，**拒绝 FIFO/设备文件阻塞**（已在 Ubuntu 24.04 `/run/systemd/sessions/*.ref` FIFO 上实测验证防卡死）；
+   - **默认全部 55 个采集器都在独立 worker 子进程运行**（程序 exec 自身，非外部工具），硬超时由主进程 `SIGTERM` → 2 秒宽限 → `SIGKILL` 回收，已完成并流式落盘的子记录仍并入 manifest；
+   - 协作取消令牌贯穿遍历/哈希；`SIGINT`/`SIGTERM` 触发优雅收尾并保留证据。
+5. **atime 低污染与诚实声明**：默认 `statx` 用 `AT_STATX_DONT_SYNC|AT_NO_AUTOMOUNT` 并优先 `O_NOATIME`（`EPERM` 降级普通读并在产物 note 与降级日志记录 atime 风险）；复制完成后用 `utimensat` 恢复源 mtime。不做 LVM/Btrfs 块快照，不挂载目标文件系统。
+6. **凭据分级与敏感标记**：`--sensitive metadata-only`（默认）只记 shadow 密码状态/行数/元数据、私钥与凭据文件只记元数据；`--sensitive full` 显式授权后才复制 shadow 哈希原文/私钥/kubeconfig/云凭据内容，并在 manifest 标 `contains_secrets=true`。
+7. **内核对齐信息留存（BTF + kallsyms）**：`inventory.kernel_meta` 纯只读复制 `/sys/kernel/btf/` 的 BTF 文件、`/proc/kallsyms` 原文（同时统计地址是否被 `kptr_restrict` 置零）、`/proc/version` banner 与 `/sys/kernel/notes`（build-id），配合离线 mquire / Volatility 3 解决云厂商定制内核无 debuginfo 的符号难题。
+8. **监管链可闭合**：`manifest.jsonl` 采集期流式写入并在收尾全局规范化（路径唯一、哈希与磁盘实际文件一致），内联 SHA-256 在复制过程中一次流式读出顺带算完（零二次磁盘读取），严格档 Zip64 打包后立即做 CRC32 + closure 对账，可用 `verify --deep` 在交接机流式重算 SHA-256（O(64 KiB) 内存，不在分析机临时目录落明文）。
+
+---
+
+## 3. 包内文件（发布包）
+
+| 文件 | 用途 |
+|---|---|
+| `linuxinfosc` | Rust 静态 musl 主程序（CLI） |
+| `LinuxInfoSC.sh` | 瘦启动器（推荐日常入口） |
+| `LinuxInfoSC-Legacy.sh` | bash ≥4.2 纯脚本独立兜底（单文件拷走可跑） |
+| `README.md` / `USAGE.md` | 快速上手与完整手册 |
+| `LICENSE` / `LICENSES/NOTICE.md` | 许可证与第三方声明 |
+| `SHA256SUMS.txt` / `build-info.json` | 包内文件完整性与构建信息（在干净机核对后再拷去现场） |
+
+**不附带、也不需要** BusyBox、Everything、自研 `.ko`、编译器或内核头文件。
+
+---
+
+## 4. 三分钟上手
+
+建议在干净机器先核对 `SHA256SUMS.txt`（Linux `sha256sum -c SHA256SUMS.txt`），再把整个目录拷到 U 盘。
 
 ```bash
-chmod +x linuxsc/LinuxSC.sh
-sudo ./linuxsc/LinuxSC.sh [输出目录]
-# 产物: LinuxSC_<IP>_<主机名>/ (四件套契约 + 分类目录)
+# 1. 推荐从启动器入口（能跑 Rust 自动走 Rust，不能跑自动转 Legacy）
+chmod +x LinuxInfoSC.sh linuxinfosc
+sudo ./LinuxInfoSC.sh --profile standard --out /mnt/usb/ir
+
+# 2. 直接跑 CLI 指定采集项与严格档打包
+sudo ./linuxinfosc collect --profile strict --out /mnt/usb/ir --zip
+
+# 3. 只快速看 P1 易失快照
+sudo ./linuxinfosc collect --profile quick --out /mnt/usb/ir --no-zip
+
+# 4. 极端环境纯脚本兜底（单文件拷走即可跑）
+sudo bash ./LinuxInfoSC-Legacy.sh --profile standard --out /mnt/usb/ir
+
+# 5. 在交接机/分析机校验归档（快检或 --deep 全量重算 SHA-256）
+./linuxinfosc verify /mnt/usb/ir/Forensic_<IP>_<host>.zip
+./linuxinfosc verify /mnt/usb/ir/Forensic_<IP>_<host>.zip --deep
+
+# 6. 兼容文本清单 sha256sum 反向校验（过滤掉头部说明行）
+cd Forensic_<IP>_<host>
+grep -E '^[0-9a-f]{64}  ' _HASH_MANIFEST.txt | sha256sum -c -
 ```
 
-## 输出契约（分析端摄取零适配）
+### 短窗口事件流采集（抓短命进程与 DNS 请求来源进程）
 
-- **LinuxSC.sh**：`_HASH_MANIFEST.txt`（逐文件 SHA256 + 绝对路径）·
-  `_COLLECTION_TIME.txt`（采集时刻 + IANA 时区）·
-  `_COLLECT_FOOTPRINT.txt`（逐命令足迹，时间+命令行）·
-  `_COLLECT_ERRORS.log`（失败/缺口零静默）· `_SYMLINKS.txt`（link→target）
-- **Strata**：`manifest.json`（逐产物 SHA256 + tool/host/起止时间 + 时区锚点 +
-  采集足迹 + 模块启停），可选 `manifest.sig`（Ed25519 整包签名，
-  分析端加载自动验签拒篡改）
+`collect` 永远是纯快照不触碰追踪状态；短时事件流用独立的 `trace` 子命令：
 
-## 目录结构
+```bash
+# 抓 30 秒 DNS 53 端口请求（AF_PACKET + classic BPF 内核过滤 + 源端口反查 PID，支持老内核，loopback 本地 stub 也能抓到客户端）
+sudo ./linuxinfosc trace --events dns --duration 30s --out /mnt/usb/trace_dns
 
-```
-strata/            Strata(Go)源码
-  cmd/strata/      子命令分派(collect/analyze/hunt/report/export/trace/keygen)
-  internal/
-    collector/     volatile/index/deepscan/accounts/loginhist/baseline/
-                   kmod/orphan/ebpf/triage/trust(chainlog)
-    analyzer/      evidence loader(验真)/verdict 规则集/correlate/hunt
-    reporter/      JSON/HTML/PDF 报告渲染
-    exporter/      可读视图导出
-  bpf/             eBPF C 源码(trace_exec/trace_net)
-linuxsc/           LinuxSC.sh(bash 采集端) + README
+# 抓 60 秒进程 exec 与网络 connect 事件（tracefs 独立实例，自动清理，3.10 老内核即可用）
+sudo ./linuxinfosc trace --events exec,net --duration 60s --out /mnt/usb/trace_proc
 ```
 
-## 文档
+输出位置：
+- DNS：`<out>/dns/dns_events.jsonl`（含 `attribution`、`qname_best_effort` 与原始 `payload_hex`）与 `trace_meta.json`（含 socket 统计与 `tp_drops` 丢包计数）；
+- exec/net：`<out>/tracefs/trace_tracefs.log`（原始 tracefs 行未裁剪）与 `trace_meta.json`（含 `cleanup_verified: true` 实例清理校验）。
 
-- `strata/README.md` —— Strata 使用文档（编译/子命令/输出契约/安全声明）
-- `linuxsc/README.md` —— LinuxSC.sh 版本记录与使用说明
+---
 
-## License
+## 5. 从源码构建
 
-[MIT](./LICENSE)
+要求 Rust 1.80+（本工程在 rustc 1.101 上验证），部署目标无需 Rust/编译器/glibc 特定版本：
+
+```bash
+# 在任意安装 rustup 的机器上（Windows 宿主也可交叉编译纯 Rust 依赖 + rust-lld）
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p linuxinfosc-cli
+# 产物: target/x86_64-unknown-linux-musl/release/linuxinfosc
+
+# 打包（在 Windows 或 Linux 上均可运行，需要 Python 3）
+python scripts/build-release.py --skip-build
+
+# 测试（若在 Windows 交叉编译到 musl 可配置远程 runner 在 Linux 上跑；在 Linux 上直接）
+cargo test --workspace
+```
+
+依赖全部纯 Rust（`serde`/`serde_json`/`libc`/`flate2`(纯 Rust miniz_oxide 后端)/`ed25519-dalek`/`getrandom`），**没有任何 C 交叉编译依赖**（SQLite rpmdb 与 Berkeley DB rpmdb 均为工程内自写纯 Rust 只读解析器）。
+
+---
+
+## 6. 实测状态与诚实边界（必读）
+
+**已在两台 Ubuntu VMware 实机 VM 完成真机测试**（测试二进制通过 cargo 远程 musl runner 传到 VM 上用 root 原生执行，不是只在 Windows 上跑解析器单测）：
+
+| 实测环境 | 内核 | bash | glibc | Docker | tracefs 实际路径 | Python |
+| --- | --- | --- | --- | --- | --- | --- |
+| VM-A：Ubuntu 24.04.4 LTS | `7.0.0-44-generic` | 5.2.21 | 2.39 | 29.1.3（overlayfs，48 个容器） | `/sys/kernel/tracing` | 3.12 |
+| VM-B：Ubuntu 18.04.6 LTS (Bionic) | `5.4.0-150-generic` | 4.4.20 | 2.27 | 20.10.21（overlayfs，19 个容器） | `/sys/kernel/debug/tracing`（父目录 `0700`） | 3.6 |
+
+- **工具链与测试执行**：两台 VM 上 `cargo test --workspace --target x86_64-unknown-linux-musl` 均为 **35 项全部通过、0 失败**（含真实内核 sock_diag/rtnetlink 对账、tracefs 实例创建清理、5.4 与 7.0 内核上 `live_trace_dns_packet_and_tracefs_exec`、`AF_PACKET` 抓 DNS 包、BDB/SQLite/utmp 解析器、防 FIFO 阻塞、Docker 默认目录与 `daemon.json` 自定义 `data-root` 离线 fixture 容器测试）。`cargo check --workspace --all-targets` 目标平台 **0 warning**。
+- **静态性**：两台 VM 上 `ldd` 均输出 `statically linked`，无 `PT_INTERP`、无 `DT_NEEDED`（Ubuntu 18.04 glibc 2.27 直接运行无兼容问题）。实测用二进制与本地 release 产物 SHA-256 完全一致。
+- **Docker 容器采集（`runtime.containers`）**：
+  - 已修复早期版本只查 `/run/docker/containers` 导致漏采的问题（实测 Docker 20.10 与 29.1 上该目录均不存在，权威磁盘配置在 `/var/lib/docker/containers/<id>/`）。现零 exec、零 socket API 直读 `<data-root>/containers/<id>/`（含 `daemon.json` 自定义 `data-root`），原样复制 `config.v2.json`（标 `contains_secrets=true`）/`hostconfig.json`/`hostname`/`hosts`/`resolv.conf` 并按 `LOG_BUDGET` 整文件复制容器日志（不截断，超限记清单），另含 image `repositories.json`（存在时）、containerd task bundle 配置、Podman 配置与 CRI 链接清单。
+  - **VM-A（root）**：48/48 容器 ID 与 `docker ps -aq --no-trunc` 完全一致，48 份 `config.v2.json` + 48 份 `hostconfig.json` 全部复制入 manifest；41 个容器日志复制（约 21.9 MB），1 个 **1.91 GB** 超大日志按 `LOG_BUDGET` 整文件跳过并登记路径与大小；全部 `config.v2.json`/`hostconfig.json` 的 manifest SHA-256 与源文件 0 不符、`contains_secrets` 标记 0 错误；summary 的 `name`/`image`/`state_running`/`state_pid`/`privileged` 及运行容器 `pid_alive_in_proc_now` 与 `docker inspect` 逐项核对 **0 不符**。
+  - **VM-B（root）**：19/19 容器 ID 与 `docker ps -aq --no-trunc` 一致，19 份 `config.v2.json` + 19 份 `hostconfig.json` 全部复制，`docker inspect` 字段核对 **0 不符**，18 个日志（约 6.9 MB）全部复制、0 预算跳过。核对期间距采集约 40 秒后有 2 个活跃蜜罐容器的 `config.v2.json` 在宿主机上被 dockerd 再次改写大小（复制窗口内 `source_changed=false`，包内自洽校验 `verified=true`），属活跃系统正常取证时间窗现象，manifest 记录的是采集时点哈希。
+  - **非 root**：两台机器 `/var/lib/docker/containers` 均权限不足，非 root 采集退出码 0，不崩溃，干净输出 `not_applicable` + `CAP_MISSING` 状态记录并在 summary 记录权限拒绝原因（同时仍采集可读的 `/etc/docker` 与目录元信息）。
+- **采集档位实跑**（均退出码 0）：
+  - VM-A：非 root `quick`、root `quick`、root `standard`、root `strict --zip` 全部通过；新版 `strict` 耗时 **38 秒**，`collected=2708`、`0 partial / 0 skipped / 0 failed / 4 NA`（含 48 容器配置与 41 容器日志），Zip64 61.8 MB。
+  - VM-B（剩余空间约 5.3 GB 低于默认 10% 文件系统安全线约 8.4 GB，触发并验证了 `DISK_LOW` 保护：未加 `--ack-disk-low` 时如实返回退出码 2 且不写证据；确认后加 `--ack-disk-low` 测试，全程剩余空间未低于 3.8 GB，远高于 2 GiB 硬底线）：
+    - 非 root `quick`：15 秒，`collected=741`，0 failed，1 NA（`volatile.audit` 为 `CAP_MISSING`）；
+    - root `quick`：7 秒，`collected=755`，0 failed；
+    - root `standard`：297 秒（大头为约 161 万文件项的 L0 `inventory.index` 全量索引，产出约 353 MB `index.jsonl` + 170 MB `index.efu`），`collected=1658`，0 failed，2 NA；
+    - root `strict --zip`：277 秒，`collected=2021`（含 19/19 容器配置与 18 日志），`0 partial / 0 skipped / 0 failed / 4 NA`，Zip64 121 MB。
+- **校验与保管链**：两台 VM 的 `strict` 包自带 `verify` / `verify --deep` 均返回 `verified=true`、closure 闭合；`_HASH_MANIFEST.txt` 经系统 `sha256sum -c` 全部通过；Python `zipfile.testzip()` 返回 `None` 且对包内证据文件逐一用 Python 重算 SHA-256 与 manifest 对比 **0 不一致**（VM-A 2705 个、VM-B 2021 个）；Ed25519 签名与 `--pub` 验签、篡改 1 字节准确判失败在此前 VM-A 测试中通过。
+- **追踪、Legacy 与启动器实测**：
+  - root `trace --events exec,dns --duration 3` 两台均 rc=0：VM-A 自动用 `/sys/kernel/tracing`，VM-B 自动发现 `/sys/kernel/debug/tracing` 并抓到 `sched_process_exec` 等 75 行事件及 2 条 DNS 事件（socket drop 0），`cleanup_verified=true`，结束后 `/sys/kernel/.../instances` 目录零残留实例；非 root `trace` 两台均 rc=0 并在 summary 如实记录 `CAP_MISSING` 与 `AF_PACKET Operation not permitted`。
+  - Legacy 脚本在两台（bash 5.2 与 bash 4.4）root `-Hash` 下 rc=0、FAIL=0（VM-A 42 行、VM-B 40 行 SHA-256 清单 `sha256sum -c` 全部 rc=0），缺失命令记 MISS；非 root Legacy rc=0，已修复非 root 读 `/proc/<pid>/{environ,maps,stack}` 时 `read` 返回 EACCES 产生的 stderr 噪音（复测 stderr 干净）；非 root 外部命令如 `iptables-save` 返回 1 时 Legacy 按设计如实记 1 条 FAIL 并保留 stderr 原文，不伪报成功。
+  - 瘦启动器 `LinuxInfoSC.sh` 在两台均实测三种路径全部 rc=0：正常 Rust、显式 `--legacy`、将 `linuxinfosc` 换成执行即失败的假 ELF 后自动回退 Legacy（日志明确打印切换原因）。
+  - 其它既有 VM-A 边界测试仍有效：FIFO 防卡死与 worker 超时强杀（退出码 1、`timed_out=true`）、SIGINT（退出码 3）、`--sensitive metadata-only`/`full` 分支差异、`filesystem.ext_raw` 32MB ext4 loop 镜像恢复与非 ext4 干净 NA。
+
+**尚未在真机实测、现场使用前需自行验证的项（诚实声明）**：
+- CentOS 7（3.10 内核、bash 4.2）、Kylin 麒麟 V10、统信 UOS、openEuler、SUSE、Alpine 等**特定发行版整机实机覆盖尚待补充**（代码和参数解析按多发行版格式设计，SQLite/BDB 样本测试覆盖了 CentOS 5/7/s390x 大端真实 rpmdb 样本，但 3.10 老内核 syscall 分支与 kysec/UOS 管控环境需现场实测；Legacy 脚本已兼容 bash 4.2 语法规避空数组 `set -u` 等坑，bash 4.2 真机未测、bash 4.4 与 5.2 已实测）。
+- `trace` 当前实现后端为 **tracefs 独立实例（exec/exit/net）+ `AF_PACKET` classic BPF（DNS）**，**未实现 eBPF ringbuf 加载后端**（内核 lockdown/BPF 限制下反而少一类失败面；tracefs 不可用如内核未编译 tracefs 时 `exec/net` 追踪会如实报错返回 `CAP_MISSING`）。
+- RPM 数据库支持 Berkeley DB Hash 后端（含内联小条目，已用真实 BDB 大小端样本测试）与 SQLite `rpmdb.sqlite` 后端（纯 Rust B-tree 只读解析）；**SUSE NDB `Packages.db` 后端不在 v0.1.0 解码范围内**：遇到 NDB 时原样复制 rpmdb 文件并在日志记降级说明，供离线工具解析。pacman 基线摘要仅在本地库含摘要段时校验。
+- `filesystem.ext_raw` 为实验性可选采集器：支持 ext4 extents 目录树与原始 inode/目录项扫描，不做 journal 重放，不做 XFS/Btrfs 原始解析；在挂载读写中的块设备上读原始块存在瞬时不一致性（summary 中已标注），强烈建议只对离线快照/镜像或已设块只读的设备使用。

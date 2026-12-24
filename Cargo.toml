@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/linuxinfosc-core",
+    "crates/linuxinfosc-platform",
+    "crates/linuxinfosc-report",
+    "crates/linuxinfosc-archive",
+    "crates/linuxinfosc-sign",
+    "crates/linuxinfosc-scheduler",
+    "crates/linuxinfosc-collectors",
+    "crates/linuxinfosc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true
