@@ -9,6 +9,29 @@ LinuxInfoSC 是与 **WinInfoSC（Rust 版）** 对齐的 Linux 应急响应采�
 
 ---
 
+## 版本更新记录与特性说明
+
+> **发布与留存规则**：自 `v0.2.0` 起，每次正式更新都会递增 `Cargo.toml` 版本号（二进制 `--version` 同步变化），并创建独立的 Git tag 与 GitHub Release（见 <https://github.com/r0th-m/LinuxinfoSC/releases>）。**不同版本的 Release 与 tag 一律保留，绝不删除旧版本、绝不覆盖旧附件或移动已发布 tag**，方便回溯与对比取证。
+
+### v0.2.0（当前版本，对应 Release `v0.2.0`）
+
+**更新主题：持久化与浏览器静态解析增强、离线根防逃逸修复、证据自身权限加固**（参考 MIT 许可的 Microsoft Autoruns for Linux 静态适配器语义，归属与许可全文见 `LICENSES/NOTICE.md`；保持零外部命令执行、纯采集不研判、55 个采集器 ID 不变、零新增第三方 crate 依赖）。
+
+- **`persistence.systemd` 精度与覆盖面提升**：按 `principal` 区分系统与各用户作用域（修复同名 unit 跨作用域互相覆盖）；完整多级 drop-in 目录链（`service.d` → 前缀 `foo-.service.d` → 模板 `foo@.service.d` → `<unit>.d`）与同文件名跨目录覆盖、`/dev/null` mask 解析；补全 `~/.local/share/systemd/user`、`/usr/local/lib/systemd/user`、`/run/user/<uid>/systemd/user`；支持模板实例展开与 timer/socket/path/automount 间接触发关联；输出 `masked`、`applied_dropin_files`、命令 argv0 静态存在性/可执行位；新增 `mount_autofs_hooks.json`（`autofs` 程序映射、`fstab` `x-systemd.*`、挂载介质 `.autorun`/`.autoopen`）。
+- **`persistence.kernel_hooks` 补齐加载器与 udev 全指令**：udev 覆盖全部 5 个规则目录并按优先级与 mask 过滤后输出 `udev_effective_actions.jsonl`（`RUN{program}`/`RUN{builtin}`/`IMPORT{program}`/`PROGRAM`/`WANTS` 与续行）；新增 `ld_so.conf`/`ld.so.conf.d` 递归 `include` glob 根内展开与防环（`ld_so_config_summary.json`）和 `/etc/alternatives` 软链目标清单（`alternatives_symlinks.json`）。
+- **新增持久化钩子面（并入现有 ID）**：NetworkManager `dispatcher.d`（含子目录）、`if-up.d`/`if-down.d`、DHCP/PPP hooks 原样复制与元数据（并入 `persistence.init_openrc` 的 `network_hook_files.json`）；`cron` `run-parts` 候选脚本可执行位与 `.` 文件名约定标记（`cron_run_parts_jobs.json`）；XDG `Hidden=true` 同名覆盖关系与 `/usr/share/applications` `.desktop` `Exec=` / `--load-extension` 扫描（`xdg_autostart_effective.json`）。
+- **`user.browser` 新增结构化集成清单 `user/browser_integrations.jsonl`**：Chromium `Preferences`/`Secure Preferences` 扩展设置、Firefox `extensions.json` 扩展状态、Firefox `pkcs11.txt` PKCS#11 原生模块路径、系统与用户 native-messaging 宿主 manifest（`path` 静态目标检查、`allowed_origins`）、企业策略 `ExtensionInstallForcelist`/`ExtensionSettings` 与外部扩展注册；补全各浏览器策略目录、Firefox 策略 JSON 与 `/usr/lib64/mozilla/native-messaging-hosts` 原样复制。
+- **`--offline-root` 符号链接防逃逸修复**：新增 `rootfs.rs` 根内容纳模块，内核 ≥5.6 使用 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`，老内核（如 5.4）自动回退逐组件 `openat`+`O_NOFOLLOW` 并用深度栈将 `..` 钳制在逻辑根内；修复了旧版 `copy_one` 中 `canonicalize` 可能跟随绝对软链读到救援系统本机文件的缺陷（回退路径的 `..` 越界问题也在测试中一并修复）。
+- **证据自身权限与写入安全**：证据目录统一 `0700`、证据文件统一 `0600`（含 `index.jsonl`/`index.efu` 和严格档同级 `.zip`、`.custody.json`），写入使用 `O_NOFOLLOW` 防符号链接覆盖；CSV 导出增加公式注入前缀转义（`.efu` 格式不变）。
+- **测试情况**：测试扩充至 **43 项**，在 Ubuntu 24.04（内核 7.0）`openat2` 默认路径与强制用户态回退路径各跑一轮均 **43/43 全过**；全量 `strict --zip`（`collected=2897`、0 failed）与权限、离线根逃逸对抗验证通过；5.4 内核 VM 在打包验证时离线未重跑（诚实声明见第 6 节）。
+
+### v0.1.0（初始 Rust 重构发布版，对应留存 Release `v0.1.0`）
+
+- 首个 Rust 静态 musl 重构正式版：以零外部命令执行的静态 musl ELF（无 `PT_INTERP`、无 `DT_NEEDED`）替代旧 Bash / Go Strata 双轨主线；确立纯采集不研判、`--sensitive metadata-only|full` 选项、55 个采集器 ID 契约、worker 子进程默认隔离、统一 `manifest.jsonl`/`summary.json`/`errors.jsonl` 与 Zip64 + `custody.json` 保管链、`verify --deep` 与 Ed25519 签名、`trace`（tracefs + `AF_PACKET` cBPF）、L0 索引与 Everything `.efu` 导出、瘦启动器 + `LinuxInfoSC-Legacy.sh` bash 兜底三轨架构。
+- 历史注记：`v0.1.0` 首次发布后曾有一次未递增版本号的同号更新，因此线上留存的 `v0.1.0` Release 附件对应的是首次同号更新后的实现（提交 `3a1bec49`）；自 `v0.2.0` 起严格执行版本递增与 Release 全留存。
+
+---
+
 ## 为什么从 Bash / Go 双轨重构为 Rust
 
 旧版 Linux 采集器有两条路线：纯 Bash 脚本（`LinuxSC.sh`）和 Go 写的深度扫描器（`Strata`）。现场实战暴露了几个核心矛盾：
@@ -48,14 +71,14 @@ md5sum -c MD5SUMS.txt
 sha256sum -c SHA256SUMS.txt
 
 # 或单独核对某一个文件
-md5sum LinuxInfoSC_0.1.0_linux_x86_64.tar.gz
-sha256sum LinuxInfoSC_0.1.0_linux_x86_64.tar.gz
+md5sum LinuxInfoSC_0.2.0_linux_x86_64.tar.gz
+sha256sum LinuxInfoSC_0.2.0_linux_x86_64.tar.gz
 ```
 
 ```bat
 :: Windows（无需安装任何工具，系统自带 certutil）
-certutil -hashfile LinuxInfoSC_0.1.0_linux_x86_64.tar.gz MD5
-certutil -hashfile LinuxInfoSC_0.1.0_linux_x86_64.tar.gz SHA256
+certutil -hashfile LinuxInfoSC_0.2.0_linux_x86_64.tar.gz MD5
+certutil -hashfile LinuxInfoSC_0.2.0_linux_x86_64.tar.gz SHA256
 ```
 
 > MD5 方便快速比对，但由于 MD5 在密码学上已不再抗碰撞，**防恶意篡改请以 SHA-256（及包内 `custody.json` / `build-info.json` 的逐文件 SHA-256）为准**。解压后还可运行 `./linuxinfosc verify <证据包.zip> --deep` 校验证据归档自身的闭合并执行 SHA-256 重算。
@@ -208,5 +231,5 @@ cargo test --workspace
 **尚未在真机实测、现场使用前需自行验证的项（诚实声明）**：
 - CentOS 7（3.10 内核、bash 4.2）、Kylin 麒麟 V10、统信 UOS、openEuler、SUSE、Alpine 等**特定发行版整机实机覆盖尚待补充**（代码和参数解析按多发行版格式设计，SQLite/BDB 样本测试覆盖了 CentOS 5/7/s390x 大端真实 rpmdb 样本，但 3.10 老内核 syscall 分支与 kysec/UOS 管控环境需现场实测；Legacy 脚本已兼容 bash 4.2 语法规避空数组 `set -u` 等坑，bash 4.2 真机未测、bash 4.4 与 5.2 已实测）。
 - `trace` 当前实现后端为 **tracefs 独立实例（exec/exit/net）+ `AF_PACKET` classic BPF（DNS）**，**未实现 eBPF ringbuf 加载后端**（内核 lockdown/BPF 限制下反而少一类失败面；tracefs 不可用如内核未编译 tracefs 时 `exec/net` 追踪会如实报错返回 `CAP_MISSING`）。
-- RPM 数据库支持 Berkeley DB Hash 后端（含内联小条目，已用真实 BDB 大小端样本测试）与 SQLite `rpmdb.sqlite` 后端（纯 Rust B-tree 只读解析）；**SUSE NDB `Packages.db` 后端不在 v0.1.0 解码范围内**：遇到 NDB 时原样复制 rpmdb 文件并在日志记降级说明，供离线工具解析。pacman 基线摘要仅在本地库含摘要段时校验。
+- RPM 数据库支持 Berkeley DB Hash 后端（含内联小条目，已用真实 BDB 大小端样本测试）与 SQLite `rpmdb.sqlite` 后端（纯 Rust B-tree 只读解析）；**SUSE NDB `Packages.db` 后端不在当前版本解码范围内**：遇到 NDB 时原样复制 rpmdb 文件并在日志记降级说明，供离线工具解析。pacman 基线摘要仅在本地库含摘要段时校验。
 - `filesystem.ext_raw` 为实验性可选采集器：支持 ext4 extents 目录树与原始 inode/目录项扫描，不做 journal 重放，不做 XFS/Btrfs 原始解析；在挂载读写中的块设备上读原始块存在瞬时不一致性（summary 中已标注），强烈建议只对离线快照/镜像或已设块只读的设备使用。

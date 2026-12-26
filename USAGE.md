@@ -1,6 +1,6 @@
 # LinuxInfoSC 使用说明书
 
-> 对应 LinuxInfoSC Rust 重构版 v0.1.0。实现与本文有出入时以 `./linuxinfosc --help` 和 `capabilities` 输出为准并回写本文。
+> 对应 LinuxInfoSC Rust 重构版 v0.2.0。实现与本文有出入时以 `./linuxinfosc --help` 和 `capabilities` 输出为准并回写本文。
 
 ---
 
