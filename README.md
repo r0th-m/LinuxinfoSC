@@ -28,9 +28,17 @@ LinuxInfoSC 是与 **WinInfoSC（Rust 版）** 对齐的 Linux 应急响应采�
 
 ---
 
+## 静态持久化深度与离线安全说明
+
+在 55 项采集器 ID 契约不变的前提下，持久化与自启动静态解析参考了 Sysinternals **Autoruns for Linux**（MIT 许可证，归属声明见 `LICENSES/NOTICE.md`）的若干语义并融入本工程纯采集体系：补齐网络状态钩子、`ld.so.conf`/`alternatives`、`autofs` 与挂载介质标记等易遗漏面；udev 规则按跨目录优先级与 mask 全指令解析；systemd 按作用域 principal 完整合并多级 drop-in 链并关联间接触发与命令目标文件静态属性；浏览器扩展策略/PKCS#11/native messaging 输出结构化清单。原始文件始终原样保留，派生视图只做客观字段提取，不做威胁打分或联网信誉查询。
+
+离线 `--offline-root` 模式对符号链接做根内容纳解析（内核 ≥5.6 用 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`，老内核自动回退逐组件 `openat` 用户态解析），防止绝对软链或 `..` 读到救援系统本机文件；所有证据输出目录强制 `0700`、证据文件 `0600` 并拒绝跟随软链写入，防止采集到的敏感数据被失陷机低权限用户二次读取。
+
+---
+
 ## 下载与防篡改校验（MD5 / SHA-256）
 
-本仓库 git 中保存完整 Rust 源码、构建配置与 Bash 兜底脚本（不包含编译缓存 `target/`）；**编译好的开箱即用包请从 GitHub Releases 页面下载**（Release 附件为 `.tar.gz` 和 `.zip` 两种等价压缩格式，附 `MD5SUMS.txt` 与 `SHA256SUMS.txt`）。
+本仓库 git 中保存完整 Rust 源码、构建配置与 Bash 兜底脚本（不包含编译缓存 `target/`）；**编译好的开箱即用包请从 GitHub Releases 页面下载**：<https://github.com/r0th-m/LinuxinfoSC/releases>（Release 附件为 `.tar.gz` 和 `.zip` 两种等价压缩格式，附 `MD5SUMS.txt` 与 `SHA256SUMS.txt`）。
 
 下载后先核对压缩包哈希，再解压使用：
 
@@ -176,7 +184,7 @@ cargo test --workspace
 | VM-A：Ubuntu 24.04.4 LTS | `7.0.0-44-generic` | 5.2.21 | 2.39 | 29.1.3（overlayfs，48 个容器） | `/sys/kernel/tracing` | 3.12 |
 | VM-B：Ubuntu 18.04.6 LTS (Bionic) | `5.4.0-150-generic` | 4.4.20 | 2.27 | 20.10.21（overlayfs，19 个容器） | `/sys/kernel/debug/tracing`（父目录 `0700`） | 3.6 |
 
-- **工具链与测试执行**：两台 VM 上 `cargo test --workspace --target x86_64-unknown-linux-musl` 均为 **35 项全部通过、0 失败**（含真实内核 sock_diag/rtnetlink 对账、tracefs 实例创建清理、5.4 与 7.0 内核上 `live_trace_dns_packet_and_tracefs_exec`、`AF_PACKET` 抓 DNS 包、BDB/SQLite/utmp 解析器、防 FIFO 阻塞、Docker 默认目录与 `daemon.json` 自定义 `data-root` 离线 fixture 容器测试）。`cargo check --workspace --all-targets` 目标平台 **0 warning**。
+- **工具链与测试执行**：此前基线版本在两台 VM（内核 7.0 与 5.4）上 `cargo test --workspace --target x86_64-unknown-linux-musl` 均为 **35 项全部通过**；本轮吸收 Autoruns 持久化逻辑与安全加固后测试扩充至 **43 项**，在 VM-A（内核 `7.0.0-44`）上以默认 `openat2` 路径和强制 `LISC_FORCE_USERSPACE_ROOTFS=1` 用户态回退路径各跑一轮，均为 **43/43 全部通过、0 失败**（新增测试覆盖离线根符号链接逃逸对抗、多层 drop-in/mask/模板/触发关联、udev mask/IMPORT、ld.so include 防环、alternatives、NetworkManager 钩子与浏览器策略/pkcs11 解析等）。`cargo check --workspace --all-targets` 目标平台 **0 warning**。说明：本轮加固完成后 VM-B（Ubuntu 18.04 / 内核 5.4）处于关机/离线状态，未能在 5.4 真内核上原生重跑 43 项测试；5.4 所走的 `openat2 ENOSYS` 用户态回退代码路径已在 VM-A 上通过强制开关与真实二进制 `--offline-root` 对抗测试覆盖，VM-B 开机后可再补一轮原生 5.4 复测。
 - **静态性**：两台 VM 上 `ldd` 均输出 `statically linked`，无 `PT_INTERP`、无 `DT_NEEDED`（Ubuntu 18.04 glibc 2.27 直接运行无兼容问题）。实测用二进制与本地 release 产物 SHA-256 完全一致。
 - **Docker 容器采集（`runtime.containers`）**：
   - 已修复早期版本只查 `/run/docker/containers` 导致漏采的问题（实测 Docker 20.10 与 29.1 上该目录均不存在，权威磁盘配置在 `/var/lib/docker/containers/<id>/`）。现零 exec、零 socket API 直读 `<data-root>/containers/<id>/`（含 `daemon.json` 自定义 `data-root`），原样复制 `config.v2.json`（标 `contains_secrets=true`）/`hostconfig.json`/`hostname`/`hosts`/`resolv.conf` 并按 `LOG_BUDGET` 整文件复制容器日志（不截断，超限记清单），另含 image `repositories.json`（存在时）、containerd task bundle 配置、Podman 配置与 CRI 链接清单。
@@ -184,7 +192,7 @@ cargo test --workspace
   - **VM-B（root）**：19/19 容器 ID 与 `docker ps -aq --no-trunc` 一致，19 份 `config.v2.json` + 19 份 `hostconfig.json` 全部复制，`docker inspect` 字段核对 **0 不符**，18 个日志（约 6.9 MB）全部复制、0 预算跳过。核对期间距采集约 40 秒后有 2 个活跃蜜罐容器的 `config.v2.json` 在宿主机上被 dockerd 再次改写大小（复制窗口内 `source_changed=false`，包内自洽校验 `verified=true`），属活跃系统正常取证时间窗现象，manifest 记录的是采集时点哈希。
   - **非 root**：两台机器 `/var/lib/docker/containers` 均权限不足，非 root 采集退出码 0，不崩溃，干净输出 `not_applicable` + `CAP_MISSING` 状态记录并在 summary 记录权限拒绝原因（同时仍采集可读的 `/etc/docker` 与目录元信息）。
 - **采集档位实跑**（均退出码 0）：
-  - VM-A：非 root `quick`、root `quick`、root `standard`、root `strict --zip` 全部通过；新版 `strict` 耗时 **38 秒**，`collected=2708`、`0 partial / 0 skipped / 0 failed / 4 NA`（含 48 容器配置与 41 容器日志），Zip64 61.8 MB。
+  - VM-A：非 root `quick`、root `quick`、root `standard`、root `strict --zip` 全部通过；本轮加固后最新版 `strict` 耗时 **41 秒**，`collected=2897`（含新增持久化解析产物、48 容器配置与容器日志）、`0 partial / 0 skipped / 0 failed / 4 NA`，Zip64 约 66.4 MB，`verify --deep` 与 `sha256sum -c` 全部通过；改动采集器在线 root/非 root `custom` 组合跑与 `--offline-root` 逃逸对抗跑均 rc=0，证据目录全部 `0700`、文件全部 `0600`（离线含 zip/custody 外部文件）。
   - VM-B（剩余空间约 5.3 GB 低于默认 10% 文件系统安全线约 8.4 GB，触发并验证了 `DISK_LOW` 保护：未加 `--ack-disk-low` 时如实返回退出码 2 且不写证据；确认后加 `--ack-disk-low` 测试，全程剩余空间未低于 3.8 GB，远高于 2 GiB 硬底线）：
     - 非 root `quick`：15 秒，`collected=741`，0 failed，1 NA（`volatile.audit` 为 `CAP_MISSING`）；
     - root `quick`：7 秒，`collected=755`，0 failed；

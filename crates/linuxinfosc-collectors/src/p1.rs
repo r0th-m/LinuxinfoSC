@@ -328,7 +328,10 @@ pub fn process_tree(ctx: &mut CollectorContext) {
     let mut csv = String::from("pid,ppid,uid,cmdline,image_sha256,image_size\n");
     for p in &procs {
         let (h, sz) = hashes.get(&p.exe).cloned().unwrap_or_default();
-        let csv_esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let csv_esc = |s: &str| {
+            let g = if s.starts_with('=') || s.starts_with('+') || s.starts_with('-') || s.starts_with('@') || s.starts_with('\t') || s.starts_with('\r') { format!("'{s}") } else { s.to_string() };
+            format!("\"{}\"", g.replace('"', "\"\""))
+        };
         csv.push_str(&format!("{},{},{},{},{},{}\n", p.pid, p.ppid, p.uid_eff, csv_esc(&p.cmdline.join(" ")), h, sz));
     }
     let _ = ctx.write_bytes("volatile/process_modules.csv", csv.as_bytes(), None, false, false);

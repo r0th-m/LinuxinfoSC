@@ -351,13 +351,13 @@ fn walk_l0(ctx: &mut CollectorContext, jsonl_rel: &str, efu_rel: Option<&str>) {
     let consumer = std::thread::spawn(move || -> std::io::Result<(u64, u64, u64, u64, u64, String, String, u64, u64)> {
         if let Some(p) = &ef_abs { if let Some(par) = p.parent() { std::fs::create_dir_all(par)?; } }
         if let Some(par) = jl_abs.parent() { std::fs::create_dir_all(par)?; }
-        let mut jbw = BufWriter::with_capacity(512 * 1024, File::create(&jl_abs)?);
+        let mut jbw = BufWriter::with_capacity(512 * 1024, crate::ctx::create_private_file(&jl_abs)?);
         let mut jhash = HashKind::sha256();
         let mut jbytes = 0u64;
 
         let mut ebw = match &ef_abs {
             Some(p) => {
-                let mut b = BufWriter::with_capacity(256 * 1024, File::create(p)?);
+                let mut b = BufWriter::with_capacity(256 * 1024, crate::ctx::create_private_file(p)?);
                 b.write_all(b"Filename,Size,Date Modified,Date Created,Attributes\r\n")?;
                 Some(b)
             }
@@ -437,6 +437,14 @@ fn walk_l0(ctx: &mut CollectorContext, jsonl_rel: &str, efu_rel: Option<&str>) {
 
 fn count_for_bytes(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+fn csv_formula_guard(s: &str) -> String {
+    if s.starts_with('=') || s.starts_with('+') || s.starts_with('-') || s.starts_with('@') || s.starts_with('\t') || s.starts_with('\r') {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    }
 }
 
 fn csv_quote(s: &str) -> String {
@@ -534,6 +542,7 @@ pub fn recursive(ctx: &mut CollectorContext) {
                 let Ok(lm) = std::fs::symlink_metadata(&p) else { continue };
                 if lm.is_dir() { stack.push(p.clone()); }
                 let disp = format!("/{}", p.strip_prefix(&rootp).unwrap_or(&p).to_string_lossy());
+                let disp = csv_formula_guard(&disp);
                 let esc = disp.replace('"', "\"\"");
                 let row = format!("\"{}\",{},{},{},{}\n", esc, lm.len(), lm.mode(), lm.mtime(), lm.ino());
                 hw.write_all(row.as_bytes()).map_err(|e| linuxinfosc_core::CollectError::io("write csv row", &e))?;

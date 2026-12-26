@@ -155,6 +155,11 @@ fn priority_in_phase(id: &str) -> u32 {
 
 pub fn run(opts: RunOpts, external_cancel: Arc<AtomicBool>) -> Result<RunResult> {
     fs::create_dir_all(&opts.out_dir).map_err(|e| CollectError::io("create output dir", &e))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&opts.out_dir, fs::Permissions::from_mode(0o700));
+    }
     let evidence_dir = opts.out_dir.clone();
     let canonical_ev = fs::canonicalize(&evidence_dir).unwrap_or_else(|_| evidence_dir.clone());
 
@@ -186,6 +191,11 @@ pub fn run(opts: RunOpts, external_cancel: Arc<AtomicBool>) -> Result<RunResult>
     let err_bus = Arc::new(ErrorBus::new());
     let state_dir = evidence_dir.join(".sched_state");
     fs::create_dir_all(&state_dir).ok();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let cancel_token = CancelToken::new();
     let ctrl = Arc::new(RunControl {
@@ -455,7 +465,41 @@ pub fn run(opts: RunOpts, external_cancel: Arc<AtomicBool>) -> Result<RunResult>
     // Remove empty scratch directory if all worker files were cleaned
     let _ = fs::remove_dir(&state_dir);
 
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        enforce_evidence_permissions(&evidence_dir);
+        if let Some(zp) = &zip_path_opt {
+            let _ = fs::set_permissions(zp, fs::Permissions::from_mode(0o600));
+        }
+        if let Some(cp) = &summary.archive.custody_path {
+            let _ = fs::set_permissions(cp, fs::Permissions::from_mode(0o600));
+        }
+    }
+
     Ok(RunResult { exit_code, evidence_dir: canonical_ev, zip_path: zip_path_opt, summary })
+}
+
+#[cfg(target_os = "linux")]
+fn enforce_evidence_permissions(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(lm) = fs::symlink_metadata(&p) else { continue };
+                if lm.file_type().is_symlink() { continue; }
+                if lm.is_dir() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+                    stack.push(p);
+                } else if lm.is_file() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
 }
 
 fn run_isolated_job(

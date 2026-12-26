@@ -11,7 +11,11 @@ mod p4;
 #[cfg(target_os = "linux")]
 mod p5;
 #[cfg(target_os = "linux")]
+mod p5_browser;
+#[cfg(target_os = "linux")]
 mod p6;
+#[cfg(target_os = "linux")]
+mod p6_hooks;
 #[cfg(target_os = "linux")]
 mod p7;
 

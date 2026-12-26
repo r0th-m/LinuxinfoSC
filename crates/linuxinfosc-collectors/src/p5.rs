@@ -273,18 +273,15 @@ pub fn browser(ctx: &mut CollectorContext) {
         }
     }
 
-    // Policy and NativeMessagingHosts directories (non-cache system config)
-    for d in ["/etc/chromium/native-messaging-hosts", "/etc/opt/chrome/native-messaging-hosts",
-              "/usr/lib/mozilla/native-messaging-hosts", "/etc/chromium/policies", "/etc/opt/edge/policies"] {
-        ctx.mirror_into(d, "user/browser_system", 16 << 20, u64::MAX, false, None);
-    }
+    let browser_integrations_summary = crate::p5_browser::collect(ctx);
 
     let _ = ctx.write_json("user/browser_summary.json", &json!({
         "browser_roots_seen": browsers_found,
         "browser_artifact_files_copied": copied_files,
         "bytes_copied": used_bytes,
         "budget_bytes": total_budget,
-        "decryption_note": "Raw SQLite databases + WAL/SHM + Local State copied; decryption/cookie parsing left to offline machine",
+        "browser_integrations_summary": browser_integrations_summary,
+        "decryption_note": "Raw SQLite databases + WAL/SHM + Local State copied; decryption/cookie parsing left to offline machine; extension/policy/pkcs11/native-host structured metadata in user/browser_integrations.jsonl",
     }), Some("/home"), false);
 }
 

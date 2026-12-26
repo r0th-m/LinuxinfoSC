@@ -51,7 +51,7 @@
 | `--timeout <ms>` / `--timeout-class T-M=180000` | 覆盖 job 超时阈值（可逗号分隔多个档位覆盖） |
 | `--on-timeout <skip\|abort\|retry>` | 超时处置：`skip` 默认继续；`abort` 触发取消收尾（退出码 3）；`retry` 对该 job 重试一次再按超时跳过处理 |
 | `--ack-disk-low` | 输出盘低于 `max(10%, 2 GiB)` 安全线时强制继续，但运行中仍守 **2 GiB 硬底线** |
-| `--offline-root <目录>` | 离线模式：所有 `/etc`、`/var` 等读取根前缀改为该目录（用于可信 Live USB 挂载目标盘后采集） |
+| `--offline-root <目录>` | 离线模式：所有 `/etc`、`/var` 等读取根前缀改为该目录（用于可信 Live USB 挂载目标盘后采集）。符号链接仅在所选根目录内部解析（内核 ≥5.6 用 `openat2(RESOLVE_IN_ROOT\|RESOLVE_NO_MAGICLINKS)`；老内核如 5.4 自动回退逐组件 `openat`+`O_NOFOLLOW` 根内解析），绝对软链与 `..` 不会逃逸到宿主机根目录；证据目录权限 `0700`、证据文件 `0600` |
 | `--no-xdev` | L0 索引允许跨文件系统挂载点（默认不跨挂载点，但挂载点本身记录进索引） |
 | `--raw-device <路径>` | 配合 `--only filesystem.ext_raw` 指定 ext4 块设备或镜像文件（只读打开） |
 | `--disable-noatime` | 禁用 `O_NOATIME`（默认开启） |
@@ -111,16 +111,16 @@
 - `user.shell_history`（多用户 bash/zsh/python/mysql/psql/redis/vim 等历史原样复制，标 PII）
 - `user.ssh_artifacts`（用户 known_hosts/config/authorized_keys/rc；私钥默认只元数据；`~/.ssh/config` 中 `ProxyCommand`/`LocalCommand`/`Match exec` 客观提取）
 - `user.recent_docs`（GTK `recently-used.xbel`、gvfs-metadata 等）
-- `user.browser`（Chrome/Chromium/Edge/国产 Chromium 同源布局与 Firefox profile 的 History/Cookies/Login Data/places/login 数据库及 WAL/SHM/Local State，排除缓存，目录带路径区分防 snap/包管理双装重名，预算封顶）
+- `user.browser`（Chrome/Chromium/Edge/Brave 等 Chromium 同源布局与 Firefox profile 的 History/Cookies/Login Data/places/login 数据库及 WAL/SHM/Local State，排除缓存，预算封顶；另输出 `user/browser_integrations.jsonl` 纯静态集成清单：Chromium `Preferences`/`Secure Preferences` 扩展设置、Firefox `extensions.json`、`pkcs11.txt` PKCS#11 原生模块路径、系统与用户 native-messaging 宿主 manifest 的 `path`/`allowed_origins`、企业策略 `ExtensionInstallForcelist`/`ExtensionSettings` 与外部扩展注册 JSON；并补全 Chrome/Edge/Brave/Chromium 策略目录、`/usr/lib64/mozilla/native-messaging-hosts`、Firefox 策略 JSON 原样复制）
 - `user.remote_access`（远控/内网穿透配置与日志文本扩展名筛选，排除二进制与安装包，仅 strict）
 - `sensitive.credentials`（kubeconfig/docker config/云 CLI 配置/npmrc/netrc/WireGuard/OpenVPN 凭据清单，默认只元数据，`full` 才复制内容标 secrets，仅 strict）
 
 ### P6 持久化与恢复（9 项）
-- `persistence.systemd`（全 unit 类型、`*.d/*.conf` drop-in 合并解析、多 `ExecStart` 空值重置/追加语义、用户级 unit、generators、wants/requires 软链、linger）
-- `persistence.cron_at`（crontab/cron.d/anacron/at spool/incron 镜像与行提取）
-- `persistence.init_openrc`（SysV `init.d`/`rc.local`/`rc*.d` 软链 + OpenRC runlevel 软链与 `conf.d`）
-- `persistence.shell_xdg`（系统与用户 profile/rc、X11 `Xsession.d`/`xprofile`/`xinitrc`、MOTD 脚本、XDG autostart 与 `Exec=` 提取）
-- `persistence.kernel_hooks`（modprobe.d `install`/`remove` 指令、modules-load、udev rules `RUN` 行提取）
+- `persistence.systemd`（按 principal 区分 system 与各用户 unit 作用域，覆盖 `/run` 运行态 unit 与用户 `/run/user/<uid>/systemd/user`、`~/.local/share/systemd/user` 等目录；完整 drop-in 优先级链 `service.d` → 前缀 `foo-.service.d` → 模板 `foo@.service.d` → `<unit>.d` 及同文件名跨目录覆盖和 `/dev/null` mask 解析；多 `ExecStart` 空值重置/追加语义、`ExecCondition`/`ExecStartPre`/`ExecStart`/`ExecStartPost` 命令 argv0 静态提取及客观 `target_state`/`target_exists`/`target_executable`；模板实例展开、timer/socket/path/automount → service 间接触发关联、`masked` 标记；`generators` 原样复制、`wants/requires` 软链、`linger`；另附 `mount_autofs_hooks.json` 解析 `autofs` master/可执行程序映射、`fstab` `x-systemd.*` 关系与已挂载介质 `.autorun`/`autoopen` 标记优先级及目标静态校验）
+- `persistence.cron_at`（crontab/cron.d/anacron/at spool/incron 镜像与行提取；`cron_run_parts_jobs.json` 单列 `hourly/daily/weekly/monthly` 及 `/etc/crontab` 中 `run-parts` 自定义目录候选脚本的可执行位、文件名是否含 `.`、符号链接目标与默认 `run-parts` 执行约定标记，避免把 `.bak`/`.dpkg-dist` 等非执行文件误当有效任务）
+- `persistence.init_openrc`（SysV `init.d`/`rc.local`/`rc*.d` 软链 + OpenRC runlevel 软链与 `conf.d`；另镜像并解析网络状态切换钩子 `network_hook_files.json`：NetworkManager `dispatcher.d`（含 `pre-up`/`pre-down`/`no-wait` 子目录）、`if-up.d`/`if-down.d`、DHCP enter/exit hooks、PPP ip-up/down hooks，附可执行位与软链信息，不执行脚本）
+- `persistence.shell_xdg`（系统与用户 profile/rc、X11 `Xsession.d`/`xprofile`/`xinitrc`、MOTD 脚本、XDG autostart 原样复制与 `Exec=` 提取；`xdg_autostart_effective.json` 计算同名 `.desktop` 用户覆盖与 `Hidden=true` 遮蔽关系、`OnlyShowIn`/`NoDisplay` 客观字段，并扫描 `/usr/share/applications` 与 `/usr/local/share/applications` 的 `.desktop` `Exec=`（含 `--load-extension` 参数提取））
+- `persistence.kernel_hooks`（modprobe.d `install`/`remove` 指令、modules-load 模块行计数；udev 覆盖全部 5 个目录含 `/run`、`/usr/local/lib`，按文件名跨目录优先级与空文件/`/dev/null` mask 判定后输出 `udev_effective_actions.jsonl` 解析 `RUN{program}`/`RUN{builtin}`/`IMPORT{program}`/`PROGRAM`/`WANTS` 并支持续行；`ld_so_config_summary.json` 解析 `ld.so.preload` 条目、`ld.so.conf` 及 `ld.so.conf.d` 递归 `include` glob 根内展开防环与搜索目录；`alternatives_symlinks.json` 列出 `/etc/alternatives` 软链词法根内解析目标及目标存在性）
 - `persistence.dbus_polkit`（DBus system-services `Exec=` 激活配置与 polkit rules/actions，仅 strict）
 - `persistence.web`（nginx/apache/lighttpd 配置文件与站点配置，排除日志与大缓存，仅 strict；无 Web 服务记 NA）
 - `fidelity.orphan_exe`（已 unlink 活进程二进制与 memfd 本体救援，单文件硬上限 100 MiB 精确截断到上限不越界多写，lite 只记元数据）
@@ -242,6 +242,7 @@ print('claimed :', [l for l in b.decode().splitlines() if l.startswith('MANIFEST
    - 挂载时用 `mount -o ro,noload /dev/sdXN /mnt/target`（**`noload` 必须加**，防止 ext4 挂载 `ro` 时仍重放日志写入目标盘！）。
 3. 采集挂载目录中的逻辑证据：
    `./linuxinfosc collect --profile standard --offline-root /mnt/target --out /mnt/usb_out --no-zip`
+   - 安全细节：离线根内符号链接采用根内容纳解析，不会跟随绝对软链读到 Live USB 本机 `/etc`；同时所有证据输出目录权限为 `0700`、证据文件为 `0600`（防止 root 采集的敏感证据被失陷机普通本地用户读取），写入临时文件拒绝跟随符号链接；CSV 清单导出对公式前缀字符做转义（`.efu` 保持 Everything 原格式不改动）。
 4. 对整块 ext4 分区/快照做原始 inode 扫描（绕过 VFS 挂载遮蔽与目录项隐藏，找未复用已删 inode）：
    `./linuxinfosc collect --profile custom --only filesystem.ext_raw --raw-device /dev/sdXN --out /mnt/usb_out_raw --no-zip`
 5. 云主机免重启方案：优先在原机跑 `standard`/`quick` 多源快照，再在云控制台由客户对系统盘/数据盘打**磁盘快照**并挂载到干净分析机，在干净机上对挂载根用 `--offline-root` 或对原始卷文件用 `--raw-device` 分析（VM 内存快照用 hypervisor dump/云内存快照，离线交给 Volatility 3 或 mquire，配合现场已采的 `kernel_meta/` BTF 与 `raw/proc/kallsyms` 辅助 KASLR 定位）。

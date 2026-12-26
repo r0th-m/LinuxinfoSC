@@ -120,6 +120,22 @@ impl CollectorContext {
     }
 
     pub fn read_regular_text(&self, path: &Path, max: u64) -> std::io::Result<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.opts.offline_root {
+            let logical = self.logical_of(path);
+            let (f, _, _) = linuxinfosc_platform::rootfs::open_root_contained(root, Path::new(&logical), false)?;
+            let mut s = Vec::new();
+            f.take(max).read_to_end(&mut s)?;
+            return Ok(String::from_utf8_lossy(&s).into_owned());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                if let Ok(real) = std::fs::canonicalize(path) {
+                    return read_regular_text(&real, max);
+                }
+            }
+        }
         read_regular_text(path, max)
     }
 
@@ -199,10 +215,10 @@ impl CollectorContext {
     {
         let full_dest = self.evidence_dir.join(dest_rel);
         if let Some(parent) = full_dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| CollectError::io("create artifact parent", &e))?;
+            create_private_dirs(parent).map_err(|e| CollectError::io("create artifact parent", &e))?;
         }
         let partial = PathBuf::from(format!("{}.partial", full_dest.display()));
-        let file = File::create(&partial).map_err(|e| CollectError::io("create partial artifact", &e))?;
+        let file = create_private_file(&partial).map_err(|e| CollectError::io("create partial artifact", &e))?;
         let mut bw = std::io::BufWriter::with_capacity(256 * 1024, file);
         let mut hw = HashingWriter { w: &mut bw, hasher: HashKind::sha256(), written: 0 };
         if let Err(e) = writer_fn(&mut hw) {
@@ -247,7 +263,7 @@ impl CollectorContext {
             }
         }
         let final_full = self.evidence_dir.join(&dest_rel_final);
-        if let Some(par) = final_full.parent() { let _ = std::fs::create_dir_all(par); }
+        if let Some(par) = final_full.parent() { let _ = create_private_dirs(par); }
         std::fs::rename(&partial, &final_full).map_err(|e| CollectError::io("rename partial artifact", &e))?;
         self.written_hashes.insert(dest_rel_final.clone(), digest.clone());
         let dest_rel = dest_rel_final.as_str();
@@ -351,7 +367,7 @@ impl CollectorContext {
                 "file_caps": caps.as_ref().and_then(|b| linuxinfosc_platform::cfg_parse::parse_vfs_cap_data(b)).map(|c| serde_json::to_value(c).ok()),
             });
             if let Ok(line) = serde_json::to_string(&entry) {
-                if let Ok(mut out) = OpenOptions::new().create(true).append(true).open(self.evidence_dir.join("raw_meta.jsonl")) {
+                if let Ok(mut out) = open_private_append(&self.evidence_dir.join("raw_meta.jsonl")) {
                     let _ = writeln!(out, "{line}");
                 }
             }
@@ -362,28 +378,47 @@ impl CollectorContext {
     pub fn copy_one(&mut self, resolved_src: &Path, dest_rel: &str, max_bytes: u64, truncatable: bool, secrets: bool) -> Result<u64> {
         #[cfg(target_os = "linux")]
         {
-            let mut real_open = resolved_src.to_path_buf();
-            let mut symlink_note = None;
-            if let Ok(lm) = std::fs::symlink_metadata(resolved_src) {
-                if lm.file_type().is_symlink() {
-                    if let Ok(tgt) = std::fs::read_link(resolved_src) {
-                        let tgt_str = tgt.to_string_lossy().to_string();
-                        self.note_symlink(&self.logical_of(resolved_src), tgt_str.clone());
-                    }
-                    match std::fs::canonicalize(resolved_src) {
-                        Ok(c) => {
-                            symlink_note = Some(format!("symlink resolved to {}", c.display()));
-                            real_open = c;
-                        }
-                        Err(e) => {
-                            self.miss(format!("dangling symlink: {e}"), Some(&resolved_src.to_string_lossy()));
-                            return Err(CollectError::io("symlink canonicalize", &e));
+            let (mut f, used_noatime, real_open, symlink_note) = if let Some(off_root) = self.opts.offline_root.clone() {
+                let logical = self.logical_of(resolved_src);
+                let mut note = None;
+                if let Ok(lm) = std::fs::symlink_metadata(resolved_src) {
+                    if lm.file_type().is_symlink() {
+                        if let Ok(tgt) = std::fs::read_link(resolved_src) {
+                            self.note_symlink(&logical, tgt.to_string_lossy().to_string());
                         }
                     }
                 }
-            }
-
-            let (mut f, used_noatime) = linuxinfosc_platform::oslinux::open_file_safe(&real_open, self.opts.no_atime)?;
+                let (f, used, resolved_lg) = linuxinfosc_platform::rootfs::open_root_contained(&off_root, Path::new(&logical), self.opts.no_atime)
+                    .map_err(|e| CollectError::io("open offline-root contained file", &e))?;
+                if std::fs::symlink_metadata(resolved_src).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    note = Some(format!("symlink resolved within offline root to {resolved_lg}"));
+                }
+                let real_for_meta = PathBuf::from(&resolved_lg);
+                (f, used, real_for_meta, note)
+            } else {
+                let mut real_open = resolved_src.to_path_buf();
+                let mut symlink_note = None;
+                if let Ok(lm) = std::fs::symlink_metadata(resolved_src) {
+                    if lm.file_type().is_symlink() {
+                        if let Ok(tgt) = std::fs::read_link(resolved_src) {
+                            let tgt_str = tgt.to_string_lossy().to_string();
+                            self.note_symlink(&self.logical_of(resolved_src), tgt_str.clone());
+                        }
+                        match std::fs::canonicalize(resolved_src) {
+                            Ok(c) => {
+                                symlink_note = Some(format!("symlink resolved to {}", c.display()));
+                                real_open = c;
+                            }
+                            Err(e) => {
+                                self.miss(format!("dangling symlink: {e}"), Some(&resolved_src.to_string_lossy()));
+                                return Err(CollectError::io("symlink canonicalize", &e));
+                            }
+                        }
+                    }
+                }
+                let (f, used) = linuxinfosc_platform::oslinux::open_file_safe(&real_open, self.opts.no_atime)?;
+                (f, used, real_open, symlink_note)
+            };
             let before = linuxinfosc_platform::oslinux::fd_stat(&f).map_err(|e| CollectError::io("fstat before", &e))?;
             let cap = max_bytes;
             let effective_limit = if truncatable && before.size > cap { cap } else { u64::MAX };
@@ -562,7 +597,7 @@ impl CollectorContext {
         if let Some(p) = note_file.parent() {
             let _ = std::fs::create_dir_all(p);
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&note_file) {
+        if let Ok(mut f) = open_private_append(&note_file) {
             let _ = writeln!(f, "# enumerate error: {}: {}", failed_dir.display(), err);
         }
     }
@@ -600,6 +635,68 @@ pub fn jsonl_bytes<T: Serialize>(items: &[T]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(path)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_dir() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        return Ok(f);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        File::create(path)
+    }
+}
+
+fn open_private_append(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        return Ok(f);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
 }
 
 pub fn read_small_text(path: &Path, max: u64) -> Option<String> {

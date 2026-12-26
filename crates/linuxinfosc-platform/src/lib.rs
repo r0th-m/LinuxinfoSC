@@ -10,3 +10,6 @@ pub mod utmp;
 
 #[cfg(target_os = "linux")]
 pub mod oslinux;
+
+#[cfg(target_os = "linux")]
+pub mod rootfs;
