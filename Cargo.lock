@@ -185,7 +185,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linuxinfosc-archive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "linuxinfosc-core",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "linuxinfosc-archive",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-collectors"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "linuxinfosc-core",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "linuxinfosc-core",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-report"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "linuxinfosc-core",
  "serde",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-scheduler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "linuxinfosc-archive",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "linuxinfosc-sign"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom",

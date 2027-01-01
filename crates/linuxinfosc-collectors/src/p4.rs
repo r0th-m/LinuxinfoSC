@@ -359,23 +359,79 @@ pub fn containers(ctx: &mut CollectorContext) {
 pub fn kubernetes(ctx: &mut CollectorContext) {
     let kube = ctx.resolve_src("/etc/kubernetes");
     let manifests = ctx.resolve_src("/etc/kubernetes/manifests");
-    if !kube.exists() {
-        ctx.emit_job_status(ArtifactStatus::NotApplicable, Some("NOT_APPLICABLE"), Some("/etc/kubernetes absent"));
+    let kubelet_var_present = ctx.resolve_src("/var/lib/kubelet").is_dir();
+    let rancher_etc_present = ctx.resolve_src("/etc/rancher").is_dir();
+    let rancher_var_present = ctx.resolve_src("/var/lib/rancher").is_dir();
+    if !kube.exists() && !kubelet_var_present && !rancher_etc_present && !rancher_var_present {
+        ctx.emit_job_status(ArtifactStatus::NotApplicable, Some("NOT_APPLICABLE"), Some("no /etc/kubernetes, /var/lib/kubelet or rancher/k3s directories found"));
         return;
     }
 
     ctx.mirror_into("/etc/kubernetes/manifests", "raw", 16 << 20, u64::MAX, false, None);
     ctx.copy_logical("/var/lib/kubelet/config.yaml", 4 << 20, false, false).ok();
 
-    for conf in ["kubelet.conf", "admin.conf", "controller-manager.conf", "scheduler.conf"] {
-        let logical = format!("/etc/kubernetes/{conf}");
-        let resolved = ctx.resolve_src(&logical);
+    for manifest_dir in [
+        "/var/lib/rancher/k3s/server/static/manifests",
+        "/var/lib/rancher/k3s/server/manifests",
+        "/var/lib/rancher/k3s/agent/pod-manifests",
+    ] {
+        if ctx.resolve_src(manifest_dir).is_dir() {
+            ctx.mirror_into(manifest_dir, "raw", 32 << 20, u64::MAX, false, None);
+        }
+    }
+    for cfg in ["/etc/rancher/k3s/config.yaml", "/etc/rancher/rke2/config.yaml"] {
+        if ctx.resolve_src(cfg).is_file() {
+            ctx.copy_logical(cfg, 4 << 20, false, false).ok();
+        }
+    }
+
+    let kubeconfig_paths = [
+        "/etc/kubernetes/kubelet.conf",
+        "/etc/kubernetes/admin.conf",
+        "/etc/kubernetes/controller-manager.conf",
+        "/etc/kubernetes/scheduler.conf",
+        "/var/lib/kubelet/kubeconfig",
+        "/var/lib/kubelet/kubelet.conf",
+        "/etc/rancher/k3s/k3s.yaml",
+        "/etc/rancher/rke2/rke2.yaml",
+    ];
+    let mut kubeconfigs_meta = Vec::new();
+    for logical in kubeconfig_paths {
+        let resolved = ctx.resolve_src(logical);
         if resolved.is_file() {
-            if ctx.sensitive_full() {
-                ctx.copy_logical(&logical, 16 << 20, false, true).ok();
+            let meta = std::fs::metadata(&resolved).ok();
+            let copied = if ctx.sensitive_full() {
+                ctx.copy_logical(logical, 16 << 20, false, true).is_ok()
             } else {
-                ctx.degrade(format!("{logical} contains kubeconfig credentials; recorded metadata only (use --sensitive full to include content)"), "CONFIG", Some(&logical));
+                false
+            };
+            if !copied {
+                ctx.degrade(format!("{logical} contains kubeconfig credentials; recorded metadata only (use --sensitive full to include content)"), "CONFIG", Some(logical));
             }
+            kubeconfigs_meta.push(json!({
+                "path": logical,
+                "size": meta.as_ref().map(|m| m.len()),
+                "mtime_secs": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                "content_collected": copied,
+            }));
+        }
+    }
+
+    let sa_dir_logical = "/var/run/secrets/kubernetes.io/serviceaccount";
+    let sa_dir = ctx.resolve_src(sa_dir_logical);
+    let mut serviceaccount_host_present = false;
+    if sa_dir.is_dir() {
+        serviceaccount_host_present = true;
+        for sub in ["namespace", "ca.crt"] {
+            let lg = format!("{sa_dir_logical}/{sub}");
+            if ctx.resolve_src(&lg).is_file() {
+                ctx.copy_logical(&lg, 1 << 20, false, false).ok();
+            }
+        }
+        let tok_lg = format!("{sa_dir_logical}/token");
+        let tok_exists = ctx.resolve_src(&tok_lg).is_file();
+        if tok_exists && ctx.sensitive_full() {
+            ctx.copy_logical(&tok_lg, 1 << 20, false, true).ok();
         }
     }
 
@@ -415,6 +471,10 @@ pub fn kubernetes(ctx: &mut CollectorContext) {
     let _ = ctx.write_json("runtime/kubernetes_summary.json", &json!({
         "static_pod_manifests_count": manifests_count,
         "pki_file_count": pki_entries.len(),
+        "kubeconfigs": kubeconfigs_meta,
+        "kubelet_var_present": kubelet_var_present,
+        "rancher_or_k3s_present": rancher_etc_present || rancher_var_present,
+        "serviceaccount_dir_present": serviceaccount_host_present,
         "sensitive_policy": if ctx.sensitive_full() { "full" } else { "metadata-only" },
         "pki_inventory": pki_entries,
     }), Some("/etc/kubernetes"), false);

@@ -40,6 +40,7 @@ collect 常用选项:
   --ack-disk-low          确认输出盘低于安全线仍继续(仅守 2 GiB 硬底线)
   --naming <default|timestamp>      输出目录命名(默认 Forensic_<IP>_<host>[_01])
   --offline-root <挂载根>           离线 Live USB 模式: 把该目录当目标机根目录读取
+  --imds <auto|off>                 IMDS 只读元数据探测(默认 auto: 仅探测链路本地地址, 绕代理, 限时<=1.5s, metadata-only 下只记 STS AccessKeyId/过期时间不记 Secret; off 关闭)
   --no-xdev               索引允许跨文件系统挂载点(默认不跨)
   --raw-device <设备/镜像>          配合 --only filesystem.ext_raw 指定 ext 原始只读对象
   --disable-noatime       禁用 O_NOATIME(默认开启, 避免污染 atime)
@@ -203,6 +204,13 @@ fn run_collect_cli(args: &[String]) -> Result<i32, CliErr> {
             "--ack-disk-low" => opts.ack_disk_low = true,
             "--naming" => naming = next_val(args, &mut i, a)?,
             "--offline-root" => opts.offline_root = Some(PathBuf::from(next_val(args, &mut i, a)?)),
+            "--imds" => {
+                let v = next_val(args, &mut i, a)?;
+                if !matches!(v.as_str(), "auto" | "off") {
+                    return Err(cerr(exit::CONFIG, format!("invalid --imds '{v}' (auto|off)")));
+                }
+                opts.imds = v;
+            }
             "--no-xdev" => opts.xdev = false,
             "--raw-device" => opts.raw_device = Some(PathBuf::from(next_val(args, &mut i, a)?)),
             "--no-interactive" => opts.interactive = false,

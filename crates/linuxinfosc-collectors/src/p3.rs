@@ -205,6 +205,8 @@ pub fn syslog(ctx: &mut CollectorContext) {
     let inv: Vec<Value> = chosen.iter().map(|(p, sz, _)| json!({"source_path": ctx.logical_of(p), "size": sz})).collect();
     let _ = ctx.write_jsonl("logs/syslog_inventory.jsonl", &inv, Some("/var/log"));
 
+    collect_web_logs(ctx);
+
     if ctx.opts.logs_policy == LogsPolicy::Inventory {
         return;
     }
@@ -236,6 +238,186 @@ pub fn syslog(ctx: &mut CollectorContext) {
         "budget_skipped": skipped_budget,
         "policy": format!("{:?}", ctx.opts.logs_policy),
     }), Some("/var/log"), false);
+}
+
+struct WebLogCand {
+    logical: String,
+    kind: &'static str,
+    origin: &'static str,
+    size: u64,
+    mtime_secs: u64,
+    prio: u32,
+}
+
+fn is_rotated_web_log(fname: &str) -> bool {
+    if fname.ends_with(".gz") || fname.ends_with(".bz2") || fname.ends_with(".xz") || fname.ends_with(".zst") {
+        return true;
+    }
+    if let Some(stem) = fname.strip_suffix(".log") {
+        return stem.chars().any(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn web_prio_and_kind(fname: &str) -> (u32, &'static str) {
+    let low = fname.to_ascii_lowercase();
+    let kind: &'static str = if low.contains("access") { "access" } else if low.contains("error") { "error" } else { "web_other" };
+    let active = matches!(low.as_str(), "access.log" | "access_log" | "error.log" | "error_log" | "catalina.out");
+    let prio = if active { 0 } else if low.ends_with(".gz") || low.ends_with(".xz") || low.ends_with(".bz2") || low.ends_with(".zst") { 3 } else if is_rotated_web_log(&low) { 2 } else { 1 };
+    (prio, kind)
+}
+
+fn scan_web_log_dir(ctx: &CollectorContext, dir_logical: &str, origin: &'static str, out: &mut std::collections::BTreeMap<String, WebLogCand>) {
+    let rp = ctx.resolve_src(dir_logical);
+    if !rp.is_dir() {
+        return;
+    }
+    for (p, sz) in list_files_recursive(&rp, 10_000) {
+        let fname = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if fname.ends_with(".tmp") || fname.ends_with(".pid") { continue; }
+        if !(fname.contains(".log") || fname.contains("access_log") || fname.contains("error_log") || fname.starts_with("catalina.out") || fname.ends_with(".txt")) {
+            continue;
+        }
+        let logical = ctx.logical_of(&p);
+        let mtime = std::fs::symlink_metadata(&p).ok().and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let (prio, kind) = web_prio_and_kind(&fname);
+        out.entry(logical.clone()).or_insert(WebLogCand { logical, kind, origin, size: sz, mtime_secs: mtime, prio });
+    }
+}
+
+fn extract_web_logs_from_conf(conf_text: &str, directives: &[&str]) -> (Vec<(String, &'static str)>, usize) {
+    let mut out = Vec::new();
+    let mut dynamic_skipped = 0usize;
+    for raw_line in conf_text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('#') || line.is_empty() { continue; }
+        let code_part = line.split('#').next().unwrap_or(line).trim_end_matches(';').trim();
+        let mut toks = code_part.split_whitespace();
+        let Some(tok0) = toks.next() else { continue };
+        if !directives.iter().any(|d| d.eq_ignore_ascii_case(tok0)) { continue; }
+        let Some(raw_path) = toks.next() else { continue };
+        let p = raw_path.trim_matches('"').trim_matches('\'').trim_end_matches(';');
+        if p.contains('$') {
+            dynamic_skipped += 1;
+            continue;
+        }
+        if !p.starts_with('/') || p.starts_with("/dev/") || p.contains("..") { continue; }
+        let kind: &'static str = if tok0.eq_ignore_ascii_case("error_log") || tok0.eq_ignore_ascii_case("ErrorLog") { "error" } else { "access" };
+        if out.len() < 64 { out.push((p.to_string(), kind)); }
+    }
+    (out, dynamic_skipped)
+}
+
+fn collect_web_logs(ctx: &mut CollectorContext) {
+    let mut cands: std::collections::BTreeMap<String, WebLogCand> = std::collections::BTreeMap::new();
+    for d in ["/var/log/nginx", "/var/log/apache2", "/var/log/httpd"] {
+        scan_web_log_dir(ctx, d, "web_log_dir", &mut cands);
+    }
+    let mut dynamic_paths_skipped = 0usize;
+    let mut conf_files_read = 0usize;
+    let mut conf_candidates: Vec<String> = vec!["/etc/nginx/nginx.conf".to_string()];
+    for cdir in ["/etc/nginx/conf.d", "/etc/nginx/sites-enabled", "/etc/httpd/conf.d", "/etc/apache2/conf-enabled", "/etc/apache2/sites-enabled"] {
+        if let Ok(rd) = std::fs::read_dir(ctx.resolve_src(cdir)) {
+            for e in rd.flatten() {
+                if conf_candidates.len() >= 128 { break; }
+                if e.path().is_file() || e.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                    conf_candidates.push(ctx.logical_of(&e.path()));
+                }
+            }
+        }
+    }
+    for cp in conf_candidates.into_iter().take(128) {
+        let rp = ctx.resolve_src(&cp);
+        let Ok(txt) = ctx.read_regular_text(&rp, 1 << 20) else { continue };
+        conf_files_read += 1;
+        let directives = if cp.starts_with("/etc/nginx") { &["access_log", "error_log"][..] } else { &["CustomLog", "ErrorLog"][..] };
+        let (found, dyn_skipped) = extract_web_logs_from_conf(&txt, directives);
+        dynamic_paths_skipped += dyn_skipped;
+        for (logical, kind) in found {
+            if cands.contains_key(&logical) { continue; }
+            let rp = ctx.resolve_src(&logical);
+            let Ok(m) = std::fs::symlink_metadata(&rp) else { continue };
+            if !m.is_file() { continue; }
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            cands.insert(logical.clone(), WebLogCand { logical, kind, origin: "server_conf", size: m.len(), mtime_secs: mtime, prio: 1 });
+        }
+    }
+
+    for d in ["/var/log/tomcat", "/var/log/tomcat7", "/var/log/tomcat8", "/var/log/tomcat9", "/var/log/tomcat10"] {
+        scan_web_log_dir(ctx, d, "tomcat_dir", &mut cands);
+    }
+    if ctx.opts.offline_root.is_none() {
+        let mut tomcat_bases: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) { continue; }
+                let cmd_p = format!("/proc/{n}/cmdline");
+                let Some(raw) = read_small_text_safe(ctx, &cmd_p, 64 << 10) else { continue };
+                for arg in raw.split('\0') {
+                    if let Some(base) = arg.strip_prefix("-Dcatalina.base=") {
+                        let base = base.trim();
+                        if base.starts_with('/') && !base.contains("..") && tomcat_bases.len() < 32 && !tomcat_bases.iter().any(|b| b == base) {
+                            tomcat_bases.push(base.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for base in tomcat_bases {
+            scan_web_log_dir(ctx, &format!("{base}/logs"), "tomcat_proc_catalina_base", &mut cands);
+        }
+    }
+
+    let mut list: Vec<WebLogCand> = cands.into_values().collect();
+    list.sort_by(|a, b| a.prio.cmp(&b.prio).then_with(|| b.mtime_secs.cmp(&a.mtime_secs)).then_with(|| a.logical.cmp(&b.logical)));
+
+    let inv: Vec<Value> = list.iter().map(|c| json!({
+        "source_path": c.logical, "size": c.size, "mtime_secs": c.mtime_secs, "kind": c.kind, "origin": c.origin,
+    })).collect();
+    let _ = ctx.write_jsonl("logs/web_logs_inventory.jsonl", &inv, Some("/var/log"));
+
+    let policy = ctx.opts.logs_policy;
+    let budget = if policy == LogsPolicy::Full || ctx.opts.copy_logs { u64::MAX } else { log_budget_total(ctx) / 4 };
+    let mut copied = 0u64;
+    let mut bytes_copied = 0u64;
+    let mut skipped_budget = 0u64;
+    let mut failed = 0u64;
+    if policy != LogsPolicy::Inventory {
+        for c in &list {
+            if ctx.cancel.is_cancelled() { break; }
+            if budget != u64::MAX && bytes_copied + c.size > budget {
+                skipped_budget += 1;
+                if skipped_budget <= 50 {
+                    emit_log_budget_skip(ctx, &c.logical, c.size, "web log budget exceeded (individual skip records capped at 50); full list in web_logs_inventory.jsonl and web_logs_summary.json");
+                }
+                continue;
+            }
+            match ctx.copy_logical(&c.logical, u64::MAX, false, false) {
+                Ok(n) if n > 0 || c.size == 0 => { copied += 1; bytes_copied += n; }
+                Ok(_) => { copied += 1; }
+                Err(_) => { failed += 1; }
+            }
+        }
+    }
+
+    let _ = ctx.write_json("logs/web_logs_summary.json", &json!({
+        "candidates_found": list.len(),
+        "files_copied": copied,
+        "bytes_copied": bytes_copied,
+        "budget_skipped": skipped_budget,
+        "failed": failed,
+        "web_budget_bytes": if budget == u64::MAX { Value::Null } else { json!(budget) },
+        "conf_files_read": conf_files_read,
+        "dynamic_config_paths_skipped": dynamic_paths_skipped,
+        "policy": format!("{:?}", policy),
+        "copy_logs_override": ctx.opts.copy_logs,
+    }), Some("/var/log"), false);
+}
+
+fn read_small_text_safe(ctx: &CollectorContext, logical: &str, max: u64) -> Option<String> {
+    ctx.read_regular_text(&ctx.resolve_src(logical), max).ok()
 }
 
 pub fn pkg_history(ctx: &mut CollectorContext) {
@@ -280,7 +462,20 @@ pub fn pkg_history(ctx: &mut CollectorContext) {
             }
         }
     }
-    let _ = ctx.write_json("logs/pkg_history_summary.json", &json!({ "package_log_files_copied": copied, "cloud_init_log_files_copied": cloud_copied }), Some("/var/log"), false);
+    let cloud_etc_copied = if ctx.resolve_src("/etc/cloud").is_dir() {
+        ctx.mirror_into("/etc/cloud", "raw", 32 << 20, 8 << 20, false, None).copied
+    } else { 0 };
+    let cloud_lib_st = if ctx.resolve_src("/var/lib/cloud").is_dir() {
+        Some(copy_cloud_text_tree(ctx, "/var/lib/cloud", "logs/cloud_init_lib_listing.tsv", 128 << 20, 16 << 20, true))
+    } else { None };
+
+    let _ = ctx.write_json("logs/pkg_history_summary.json", &json!({
+        "package_log_files_copied": copied,
+        "cloud_init_log_files_copied": cloud_copied,
+        "cloud_init_etc_files_copied": cloud_etc_copied,
+        "cloud_init_lib_text_tree": cloud_lib_st,
+        "note": "cloud-init scripts and user-data copied as bootstrap evidence with contains_secrets=true (scripts may embed bootstrap secrets); sem/ lock dirs and *.pkl binary caches listed only",
+    }), Some("/var/log"), false);
 }
 
 pub fn login_raw(ctx: &mut CollectorContext) {
@@ -330,6 +525,117 @@ pub fn login_raw(ctx: &mut CollectorContext) {
         "btmp_events_parsed_assumed_glibc384": btmp_events.len(),
         "note": "Raw binary files under raw/var/log are authoritative; JSONL is derived best-effort view",
     }), Some("/var/log"), false);
+}
+
+#[derive(Default, serde::Serialize)]
+struct TextTreeStats {
+    files_seen: u64,
+    copied: u64,
+    bytes_copied: u64,
+    skipped_ext_or_binary: u64,
+    skipped_single_cap: u64,
+    skipped_total_budget: u64,
+    symlinks_listed_only: u64,
+    skipped_sem_files: u64,
+}
+
+fn is_text_tree_candidate(name_lower: &str, size: u64) -> bool {
+    if name_lower.ends_with(".key") || name_lower.ends_with(".prv") || name_lower.starts_with("id_rsa") || name_lower.starts_with("id_ed25519") {
+        return false;
+    }
+    let deny_ext = [".so", ".a", ".o", ".pyc", ".pkl", ".whl", ".jar", ".war", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".deb", ".rpm", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".db", ".sqlite", ".sqlite3", ".so.0"];
+    if deny_ext.iter().any(|e| name_lower.ends_with(e)) {
+        return false;
+    }
+    let allow_ext = [".log", ".txt", ".json", ".xml", ".yaml", ".yml", ".conf", ".cfg", ".ini", ".sh", ".py", ".pl", ".rb", ".ps1", ".bat", ".cmd", ".properties", ".out", ".err", ".csv", ".list", ".service", ".timer", ".socket", ".target"];
+    if allow_ext.iter().any(|e| name_lower.ends_with(e)) || name_lower.contains(".log.") {
+        return true;
+    }
+    let no_ext = !name_lower.rsplit('/').next().unwrap_or(name_lower).contains('.');
+    let special_names = ["user-data", "runcmd", "stdout", "stderr", "output", "result", "goalstate", "settings", "status", "script", "cloud.cfg"];
+    if special_names.contains(&name_lower) || name_lower.starts_with("ovf-env") || name_lower.starts_with("extensionsettings") {
+        return true;
+    }
+    no_ext && size <= (4 << 20)
+}
+
+fn copy_cloud_text_tree(
+    ctx: &mut CollectorContext,
+    logical_root: &str,
+    listing_rel: &str,
+    max_total_bytes: u64,
+    max_single_bytes: u64,
+    secrets_label: bool,
+) -> TextTreeStats {
+    let mut st = TextTreeStats::default();
+    let root_resolved = ctx.resolve_src(logical_root);
+    let mut stack = vec![root_resolved.clone()];
+    let mut listing: Vec<String> = vec!["DISPOSITION\tSIZE\tLOGICAL_PATH\tREASON".to_string()];
+    while let Some(d) = stack.pop() {
+        if ctx.cancel.is_cancelled() { break; }
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            listing.push(format!("SKIP_DIR\t0\t{}\tREAD_DIR_FAILED", ctx.logical_of(&d)));
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let logical = ctx.logical_of(&p);
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            if meta.is_dir() {
+                if p.file_name().map(|n| n == "sem").unwrap_or(false) {
+                    st.skipped_sem_files += 1;
+                    continue;
+                }
+                stack.push(p);
+                continue;
+            }
+            st.files_seen += 1;
+            if meta.file_type().is_symlink() {
+                st.symlinks_listed_only += 1;
+                let tgt = std::fs::read_link(&p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+                listing.push(format!("SYMLINK_ONLY\t0\t{}\t-> {}", logical, tgt));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let sz = meta.len();
+            let name_low = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !is_text_tree_candidate(&name_low, sz) {
+                st.skipped_ext_or_binary += 1;
+                listing.push(format!("SKIP_TYPE\t{}\t{}\tBIN_OR_NON_TEXT_EXTENSION_LISTED_ONLY", sz, logical));
+                continue;
+            }
+            if sz > max_single_bytes {
+                st.skipped_single_cap += 1;
+                listing.push(format!("SKIP_SIZE\t{}\t{}\tEXCEEDS_SINGLE_CAP", sz, logical));
+                continue;
+            }
+            if st.bytes_copied + sz > max_total_bytes {
+                st.skipped_total_budget += 1;
+                listing.push(format!("SKIP_TOTAL_BUDGET\t{}\t{}\tEXCEEDS_TREE_TOTAL_BUDGET", sz, logical));
+                continue;
+            }
+            let dest = format!("raw{}", logical.replace('\\', "/"));
+            match ctx.copy_one(&p, &dest, max_single_bytes, false, secrets_label) {
+                Ok(n) => {
+                    st.copied += 1;
+                    st.bytes_copied += n;
+                    listing.push(format!("COPIED\t{}\t{}\tSHA256_IN_MANIFEST", n, logical));
+                }
+                Err(err) => {
+                    listing.push(format!("COPY_FAILED\t{}\t{}\t{}", sz, logical, err.reason_code));
+                }
+            }
+        }
+    }
+    listing.sort_by(|a, b| {
+        let la = a.split('\t').nth(2).unwrap_or("");
+        let lb = b.split('\t').nth(2).unwrap_or("");
+        la.cmp(lb)
+    });
+    let _ = ctx.write_bytes(listing_rel, format!("{}\n", listing.join("\n")).as_bytes(), Some(logical_root), true, false);
+    st
 }
 
 fn approx_dir_size(p: &Path, cap_stop: u64) -> u64 {
@@ -427,9 +733,44 @@ pub fn cloud_agents(ctx: &mut CollectorContext) {
     ctx.copy_logical("/var/log/falco_events.log", 16 << 20, false, false).ok();
 
     let _ = ctx.write_bytes("cloud_agents/_presence.txt", presence_lines.as_bytes(), None, true, false);
+    let text_trees_spec: [(&str, &str, u64, u64, bool); 14] = [
+        ("/usr/local/share/aliyun-assist", "ali_assist_share", 128, 16, true),
+        ("/var/log/aliyun-assist", "ali_assist_log", 64, 16, false),
+        ("/usr/local/aliyun-assist", "ali_assist_usr", 64, 16, true),
+        ("/usr/local/qcloud/tat_agent", "tencent_tat_usr", 64, 16, true),
+        ("/var/log/tat_agent", "tencent_tat_log", 64, 16, false),
+        ("/var/lib/tat_agent", "tencent_tat_state", 64, 16, true),
+        ("/etc/amazon/ssm", "aws_ssm_etc", 16, 4, false),
+        ("/var/lib/amazon/ssm", "aws_ssm_state", 128, 16, true),
+        ("/var/lib/waagent", "azure_waagent_lib", 256, 16, true),
+        ("/var/log/waagent", "azure_waagent_logdir", 32, 16, false),
+        ("/var/log/azure", "azure_ext_logs", 128, 16, false),
+        ("/etc/google", "gcp_etc", 16, 4, false),
+        ("/var/log/google-guest-agent", "gcp_agent_log", 32, 16, false),
+        ("/var/lib/google-guest-agent", "gcp_agent_lib", 32, 16, false),
+    ];
+    let mut text_tree_entries = Vec::new();
+    let mut found_text_trees = 0usize;
+    for (logical, tag, total_mb, single_mb, secret_lbl) in text_trees_spec {
+        if !ctx.resolve_src(logical).is_dir() {
+            presence_lines.push_str(&format!("TEXT_TREE_MISSING\t{}\t{}\n", tag, logical));
+            continue;
+        }
+        found_text_trees += 1;
+        let st = copy_cloud_text_tree(ctx, logical, &format!("cloud_agents/{}_listing.tsv", tag), total_mb << 20, single_mb << 20, secret_lbl);
+        presence_lines.push_str(&format!("TEXT_TREE_FOUND\t{}\t{}\t{}\tcopied={}\n", tag, logical, st.copied, st.skipped_single_cap + st.skipped_total_budget + st.skipped_ext_or_binary));
+        text_tree_entries.push(json!({"tag": tag, "source_root": logical, "stats": st}));
+    }
+    if ctx.resolve_src("/var/log/waagent.log").is_file() {
+        ctx.copy_logical("/var/log/waagent.log", 64 << 20, true, false).ok();
+    }
+
+    let _ = ctx.write_bytes("cloud_agents/_presence.txt", presence_lines.as_bytes(), None, true, false);
     let _ = ctx.write_json("cloud_agents/summary.json", &json!({
         "p0_found": found_p0, "p1_found": found_p1,
-        "note": "Agent presence/absence is recorded as objective facts (agent disabled/killed is context for analyst); large dirs capped with listing",
+        "text_trees_found": found_text_trees,
+        "text_trees": text_tree_entries,
+        "note": "Agent presence/absence is recorded as objective facts (agent disabled/killed is context for analyst); large dirs capped with listing; text_trees copy scripts/logs (marked contains_secrets when task/provisioning scripts may embed secrets) and list binaries/large files without copying them",
     }), None, false);
 }
 

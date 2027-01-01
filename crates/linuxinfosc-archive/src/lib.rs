@@ -591,7 +591,7 @@ pub fn verify_zip(
             duplicate,
             verified: closure_ok,
             verified_utc: rfc3339_utc(now_unix_secs()),
-            verifier_version: "linuxinfosc-0.1.0".into(),
+            verifier_version: format!("linuxinfosc-{}", env!("CARGO_PKG_VERSION")),
         },
         problems,
     })

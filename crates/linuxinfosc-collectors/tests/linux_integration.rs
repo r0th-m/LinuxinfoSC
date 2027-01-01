@@ -318,3 +318,243 @@ fn kernel_hooks_udev_loader_alternatives_and_browser_fixture() {
 
     for p in [&rootfs, &evd, &evd2, &evd_b] { let _ = fs::remove_dir_all(p); }
 }
+
+#[test]
+fn web_logs_collected_from_dirs_conf_and_inventory_policy() {
+    use linuxinfosc_core::spec::LogsPolicy;
+    let rootfs = tmp_dir("weblog_rootfs");
+    let evd = tmp_dir("weblog_evd");
+    let evd_inv = tmp_dir("weblog_evd_inv");
+    for d in ["var/log/nginx", "var/log/httpd", "etc/nginx/conf.d", "srv/weblogs"] {
+        fs::create_dir_all(rootfs.join(d)).unwrap();
+    }
+    fs::write(rootfs.join("var/log/nginx/access.log"), b"10.0.0.1 - - [01/Jan/2027:10:00:00 +0800] \"POST /login HTTP/1.1\" 200\n").unwrap();
+    fs::write(rootfs.join("var/log/nginx/access.log.2.gz"), b"fake-gz-bytes").unwrap();
+    fs::write(rootfs.join("var/log/nginx/example.com.error.log"), b"2027/01/01 error sample\n").unwrap();
+    fs::write(rootfs.join("var/log/httpd/access_log"), b"127.0.0.1 - frank [01/Jan/2027:10:00:00] \"GET / HTTP/1.0\" 200\n").unwrap();
+    fs::write(rootfs.join("etc/nginx/nginx.conf"), b"user nginx;\nhttp {\n    access_log /var/log/nginx/access.log;\n    include /etc/nginx/conf.d/*.conf;\n}\n").unwrap();
+    fs::write(rootfs.join("etc/nginx/conf.d/custom.conf"), b"server {\n    access_log /srv/weblogs/custom_access.log;\n    access_log /var/log/nginx/$host-var.log;\n}\n").unwrap();
+    fs::write(rootfs.join("srv/weblogs/custom_access.log"), b"custom vhost hit\n").unwrap();
+
+    let mut opts = RunOpts::default();
+    opts.offline_root = Some(rootfs.clone());
+    let mut ctx = CollectorContext::new("logs.syslog", opts, evd.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut ctx);
+
+    for rel in [
+        "raw/var/log/nginx/access.log",
+        "raw/var/log/nginx/example.com.error.log",
+        "raw/var/log/httpd/access_log",
+        "raw/srv/weblogs/custom_access.log",
+        "logs/web_logs_inventory.jsonl",
+        "logs/web_logs_summary.json",
+    ] {
+        assert!(evd.join(rel).is_file(), "expected artifact {rel}; summary={:?} records={:?}", fs::read_to_string(evd.join("logs/web_logs_summary.json")).ok(), ctx.records.iter().map(|r| (&r.path, &r.status, &r.skip_reason)).collect::<Vec<_>>());
+    }
+    assert_eq!(fs::read(evd.join("raw/srv/weblogs/custom_access.log")).unwrap(), b"custom vhost hit\n");
+    let summary: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd.join("logs/web_logs_summary.json")).unwrap()).unwrap();
+    assert!(summary["candidates_found"].as_u64().unwrap() >= 5);
+    assert!(summary["dynamic_config_paths_skipped"].as_u64().unwrap() >= 1, "variable-based access_log skipped and counted");
+    for r in &ctx.records {
+        if r.is_evidence_payload() {
+            let f = evd.join(&r.path);
+            assert_eq!(linuxinfosc_core::hash::sha256_file(&f).unwrap(), r.sha256.clone().unwrap());
+        }
+    }
+
+    let mut inv_opts = RunOpts::default();
+    inv_opts.offline_root = Some(rootfs.clone());
+    inv_opts.logs_policy = LogsPolicy::Inventory;
+    let mut inv_ctx = CollectorContext::new("logs.syslog", inv_opts, evd_inv.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut inv_ctx);
+    assert!(evd_inv.join("logs/web_logs_inventory.jsonl").is_file());
+    assert!(!evd_inv.join("raw/var/log/nginx/access.log").exists(), "inventory policy must not copy web log payloads");
+    let inv_summary: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd_inv.join("logs/web_logs_summary.json")).unwrap()).unwrap();
+    assert_eq!(inv_summary["files_copied"].as_u64(), Some(0));
+
+    let _ = fs::remove_dir_all(&rootfs);
+    let _ = fs::remove_dir_all(&evd);
+    let _ = fs::remove_dir_all(&evd_inv);
+}
+
+#[test]
+fn cloud_agents_text_trees_and_cloud_init_scripts_fixture() {
+    let rootfs = tmp_dir("cloud_rootfs");
+    let evd_a = tmp_dir("cloud_evd_a");
+    let evd_p = tmp_dir("cloud_evd_p");
+    for d in [
+        "usr/local/share/aliyun-assist/work/inv_1",
+        "var/lib/waagent/CustomScript/download/0",
+        "etc/amazon/ssm",
+        "var/lib/amazon/ssm/instance-associations/i-1",
+        "etc/cloud/cloud.cfg.d",
+        "var/lib/cloud/instance/scripts",
+        "var/lib/cloud/instance/sem",
+    ] {
+        fs::create_dir_all(rootfs.join(d)).unwrap();
+    }
+    fs::write(rootfs.join("usr/local/share/aliyun-assist/work/inv_1/job.sh"), b"#!/bin/sh\nid > /tmp/pwned\n").unwrap();
+    fs::write(rootfs.join("var/lib/waagent/CustomScript/download/0/run.sh"), b"#!/bin/bash\necho azure-backdoor\n").unwrap();
+    fs::write(rootfs.join("var/lib/waagent/CustomScript/download/0/pkg.bin"), vec![0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+    fs::write(rootfs.join("etc/amazon/ssm/amazon-ssm-agent.json"), b"{\"Audit\":{\"CloudWatch\":\"false\"}}\n").unwrap();
+    fs::write(rootfs.join("var/lib/amazon/ssm/instance-associations/i-1/stdout"), b"task output line\n").unwrap();
+
+    fs::write(rootfs.join("etc/cloud/cloud.cfg.d/99-custom.cfg"), b"runcmd:\n - [ sh, -c, \"echo hi >> /etc/rc.local\" ]\n").unwrap();
+    fs::write(rootfs.join("var/lib/cloud/instance/scripts/per-boot"), b"#!/bin/sh\necho backdoor-boot\n").unwrap();
+    fs::write(rootfs.join("var/lib/cloud/instance/user-data.txt"), b"#cloud-config\npassword: bootstrappass\n").unwrap();
+    fs::write(rootfs.join("var/lib/cloud/instance/obj.pkl"), b"\x80\x04N.").unwrap();
+    fs::write(rootfs.join("var/lib/cloud/instance/sem/sem_once"), b"").unwrap();
+
+    let mut opts_a = RunOpts::default();
+    opts_a.offline_root = Some(rootfs.clone());
+    let mut ctx_a = CollectorContext::new("logs.cloud_agents", opts_a, evd_a.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut ctx_a);
+
+    let job_rel = "raw/usr/local/share/aliyun-assist/work/inv_1/job.sh";
+    assert_eq!(fs::read(evd_a.join(job_rel)).unwrap(), b"#!/bin/sh\nid > /tmp/pwned\n");
+    assert!(ctx_a.records.iter().any(|r| r.path == job_rel && r.contains_secrets), "cloud task scripts flagged contains_secrets");
+    assert!(evd_a.join("raw/var/lib/waagent/CustomScript/download/0/run.sh").is_file());
+    assert!(!evd_a.join("raw/var/lib/waagent/CustomScript/download/0/pkg.bin").exists(), "binary extension listed only in waagent text tree");
+    let wa_listing = fs::read_to_string(evd_a.join("cloud_agents/azure_waagent_lib_listing.tsv")).unwrap();
+    assert!(wa_listing.contains("pkg.bin") && wa_listing.contains("SKIP_TYPE"));
+    assert!(evd_a.join("raw/etc/amazon/ssm/amazon-ssm-agent.json").is_file());
+    assert!(evd_a.join("raw/var/lib/amazon/ssm/instance-associations/i-1/stdout").is_file());
+    assert!(evd_a.join("cloud_agents/summary.json").is_file());
+
+    let mut opts_p = RunOpts::default();
+    opts_p.offline_root = Some(rootfs.clone());
+    let mut ctx_p = CollectorContext::new("logs.pkg_history", opts_p, evd_p.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut ctx_p);
+    assert!(evd_p.join("raw/etc/cloud/cloud.cfg.d/99-custom.cfg").is_file());
+    let pb_rel = "raw/var/lib/cloud/instance/scripts/per-boot";
+    assert!(evd_p.join(pb_rel).is_file());
+    assert!(ctx_p.records.iter().any(|r| r.path == pb_rel && r.contains_secrets));
+    assert!(evd_p.join("raw/var/lib/cloud/instance/user-data.txt").is_file());
+    assert!(!evd_p.join("raw/var/lib/cloud/instance/obj.pkl").exists(), "python pickle cache excluded");
+    let cl_listing = fs::read_to_string(evd_p.join("logs/cloud_init_lib_listing.tsv")).unwrap();
+    assert!(cl_listing.contains("obj.pkl"), "excluded pickle still accounted in listing");
+
+    for p in [&rootfs, &evd_a, &evd_p] { let _ = fs::remove_dir_all(p); }
+}
+
+#[test]
+fn kubernetes_non_kubeadm_gate_and_sensitive_kubeconfigs() {
+    use linuxinfosc_core::spec::SensitivePolicy;
+    let rootfs = tmp_dir("kube_rootfs");
+    let evd_m = tmp_dir("kube_evd_m");
+    let evd_f = tmp_dir("kube_evd_f");
+    let evd_na = tmp_dir("kube_evd_na");
+    fs::create_dir_all(rootfs.join("var/lib/kubelet")).unwrap();
+    fs::create_dir_all(rootfs.join("etc/rancher/k3s")).unwrap();
+    fs::write(rootfs.join("var/lib/kubelet/config.yaml"), b"kind: KubeletConfiguration\napiVersion: kubelet.config.k8s.io/v1beta1\n").unwrap();
+    fs::write(rootfs.join("var/lib/kubelet/kubeconfig"), b"apiVersion: v1\nclusters: []\nuser: secret-kubeconfig\n").unwrap();
+    fs::write(rootfs.join("etc/rancher/k3s/k3s.yaml"), b"apiVersion: v1\nkind: Config\nk3s-secret-token: abc\n").unwrap();
+
+    let mut m_opts = RunOpts::default();
+    m_opts.offline_root = Some(rootfs.clone());
+    let mut m_ctx = CollectorContext::new("runtime.kubernetes", m_opts, evd_m.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut m_ctx);
+    assert!(evd_m.join("raw/var/lib/kubelet/config.yaml").is_file());
+    assert!(!evd_m.join("raw/etc/rancher/k3s/k3s.yaml").exists(), "k3s kubeconfig gated by metadata-only");
+    let ms: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd_m.join("runtime/kubernetes_summary.json")).unwrap()).unwrap();
+    assert_eq!(ms["kubelet_var_present"], true);
+    assert_eq!(ms["rancher_or_k3s_present"], true);
+    let kc_arr = ms["kubeconfigs"].as_array().unwrap();
+    assert!(kc_arr.iter().any(|k| k["path"] == "/var/lib/kubelet/kubeconfig" && k["content_collected"] == false));
+
+    let mut f_opts = RunOpts::default();
+    f_opts.offline_root = Some(rootfs.clone());
+    f_opts.sensitive = SensitivePolicy::Full;
+    let mut f_ctx = CollectorContext::new("runtime.kubernetes", f_opts, evd_f.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut f_ctx);
+    assert!(evd_f.join("raw/etc/rancher/k3s/k3s.yaml").is_file());
+    let k3s_rel = "raw/etc/rancher/k3s/k3s.yaml";
+    assert!(f_ctx.records.iter().any(|r| r.path == k3s_rel && r.contains_secrets));
+
+    let empty_root = tmp_dir("kube_empty_root");
+    let mut na_opts = RunOpts::default();
+    na_opts.offline_root = Some(empty_root.clone());
+    let mut na_ctx = CollectorContext::new("runtime.kubernetes", na_opts, evd_na.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut na_ctx);
+    assert!(na_ctx.records.iter().any(|r| r.status == linuxinfosc_report::ArtifactStatus::NotApplicable));
+
+    for p in [&rootfs, &evd_m, &evd_f, &evd_na, &empty_root] { let _ = fs::remove_dir_all(p); }
+}
+
+#[test]
+fn cloud_cli_credentials_metadata_gate_and_full_copy() {
+    use linuxinfosc_core::spec::SensitivePolicy;
+    let rootfs = tmp_dir("cred_rootfs");
+    let evd_m = tmp_dir("cred_evd_m");
+    let evd_f = tmp_dir("cred_evd_f");
+    for d in ["root/.azure", "home/alice/.tccli", "etc"] {
+        fs::create_dir_all(rootfs.join(d)).unwrap();
+    }
+    fs::write(rootfs.join("etc/passwd"), b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\n").unwrap();
+    fs::write(rootfs.join("root/.ossutilconfig"), b"[Credentials]\naccessKeyID=LTAI_FAKE_TEST\naccessKeySecret=SECRETVAL\n").unwrap();
+    fs::write(rootfs.join("root/.s3cfg"), b"access_key = FAKEKEY\nsecret_key = FAKESECRET\n").unwrap();
+    fs::write(rootfs.join("home/alice/.tccli/default.configure"), b"secretId = SID_FAKE\nsecretKey = SKEY_FAKE\n").unwrap();
+    fs::write(rootfs.join("root/.azure/azureProfile.json"), b"{\"subscriptions\":[]}\n").unwrap();
+
+    let mut m_opts = RunOpts::default();
+    m_opts.offline_root = Some(rootfs.clone());
+    let mut m_ctx = CollectorContext::new("sensitive.credentials", m_opts, evd_m.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut m_ctx);
+    let ms: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd_m.join("sensitive/credentials_inventory.json")).unwrap()).unwrap();
+    let entries = ms["entries"].as_array().unwrap();
+    for suffix in ["/root/.ossutilconfig", "/root/.s3cfg", "/home/alice/.tccli/default.configure", "/root/.azure/azureProfile.json"] {
+        assert!(entries.iter().any(|e| e["path"].as_str().map(|p| p.ends_with(suffix)).unwrap_or(false)), "missing metadata entry for {suffix}");
+    }
+    assert!(!evd_m.join("raw/root/.ossutilconfig").exists(), "metadata-only must not copy cloud credential file bodies");
+
+    let mut f_opts = RunOpts::default();
+    f_opts.offline_root = Some(rootfs.clone());
+    f_opts.sensitive = SensitivePolicy::Full;
+    let mut f_ctx = CollectorContext::new("sensitive.credentials", f_opts, evd_f.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut f_ctx);
+    assert!(evd_f.join("raw/root/.ossutilconfig").is_file());
+    assert!(evd_f.join("raw/home/alice/.tccli/default.configure").is_file());
+    assert!(evd_f.join("raw/root/.azure/azureProfile.json").is_file());
+
+    for p in [&rootfs, &evd_m, &evd_f] { let _ = fs::remove_dir_all(p); }
+}
+
+#[test]
+fn imds_skipped_cleanly_in_offline_root_and_written_as_json() {
+    let rootfs = tmp_dir("imds_rootfs");
+    let evd = tmp_dir("imds_evd");
+    fs::create_dir_all(rootfs.join("etc")).unwrap();
+    fs::write(rootfs.join("etc/os-release"), b"NAME=\"TestOS\"\nID=test\n").unwrap();
+    let mut opts = RunOpts::default();
+    opts.offline_root = Some(rootfs.clone());
+    let mut ctx = CollectorContext::new("volatile.system", opts, evd.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut ctx);
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd.join("machine/imds.json")).unwrap()).unwrap();
+    assert_eq!(v["skipped"], true);
+    assert_eq!(v["reason"], "OFFLINE_ROOT_MODE_NO_NETWORK");
+    let _ = fs::remove_dir_all(&rootfs);
+    let _ = fs::remove_dir_all(&evd);
+}
+
+#[test]
+fn l0_walk_excludes_its_own_output_dir_inside_walk_root() {
+    let rootfs = tmp_dir("l0_rootfs");
+    let evd = rootfs.join("out_evd_self");
+    fs::create_dir_all(rootfs.join("etc")).unwrap();
+    fs::write(rootfs.join("etc/hello.conf"), b"data=1\n").unwrap();
+    fs::create_dir_all(&evd).unwrap();
+    fs::write(evd.join("preexisting.txt"), b"should-be-excluded-by-out_abs").unwrap();
+
+    let mut opts = RunOpts::default();
+    opts.offline_root = Some(rootfs.clone());
+    let mut ctx = CollectorContext::new("inventory.index", opts, evd.clone(), CancelToken::new());
+    linuxinfosc_collectors::run_collector(&mut ctx);
+    let idx_txt = fs::read_to_string(evd.join("inventory/index.jsonl")).unwrap();
+    assert!(idx_txt.contains("hello.conf"), "fixture file indexed");
+    assert!(!idx_txt.contains("preexisting.txt"), "self output directory excluded from index walk");
+    assert!(evd.join("inventory/index.efu").is_file());
+    let summary: serde_json::Value = serde_json::from_str(&fs::read_to_string(evd.join("inventory/index_summary.json")).unwrap()).unwrap();
+    assert!(summary["entries"].as_u64().unwrap() >= 2);
+
+    let _ = fs::remove_dir_all(&rootfs);
+}

@@ -111,6 +111,12 @@ pub struct RunOpts {
     pub xdev: bool,
     pub raw_device: Option<PathBuf>,
     pub tool_version: String,
+    #[serde(default = "default_imds_mode")]
+    pub imds: String,
+}
+
+fn default_imds_mode() -> String {
+    "auto".to_string()
 }
 
 impl Default for RunOpts {
@@ -143,7 +149,8 @@ impl Default for RunOpts {
             offline_root: None,
             xdev: true,
             raw_device: None,
-            tool_version: "0.1.0".to_string(),
+            tool_version: "0.3.0".to_string(),
+            imds: default_imds_mode(),
         }
     }
 }

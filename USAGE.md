@@ -1,6 +1,6 @@
 # LinuxInfoSC 使用说明书
 
-> 对应 LinuxInfoSC Rust 重构版 v0.2.0。实现与本文有出入时以 `./linuxinfosc --help` 和 `capabilities` 输出为准并回写本文。
+> 对应 LinuxInfoSC Rust 重构版 v0.3.0。实现与本文有出入时以 `./linuxinfosc --help` 和 `capabilities` 输出为准并回写本文。
 
 ---
 
@@ -28,8 +28,8 @@
 | Profile | 包含范围 | 默认 Zip64 打包 | 日志策略 |
 |---|---|---|---|
 | `quick` | 仅 P1 易失快照标配（16 项 P1 中标注 quick 的项，含内核元数据见下） | 关 | 不触发 P3 |
-| `standard`（默认） | P1–P7 标配核心项（共约 43 项标准默认开启项） | 关 | `budget`（总预算 `min(4 GiB, 可用空间 50%)`，按 auditd/journal/syslog 比例分配） |
-| `strict` | 全部核心标配 + 严格扩展项（strict-only 的进程树镜像哈希、内核栈原文、sysstat、远控/敏感凭据元数据、Web/DBus 持久化、deleted fd 恢复等） | **开** | `full`（无总量上限，仅守磁盘安全线；可 `--logs budget` 覆盖） |
+| `standard`（默认） | P1–P7 标配核心项（共 45 项标准默认开启项） | 关 | `budget`（总预算 `min(4 GiB, 可用空间 50%)`，按 auditd/journal/syslog/Web 日志比例分配） |
+| `strict` | 全部核心标配 + 严格扩展项（strict-only 的进程树镜像哈希、内核栈原文、sysstat、远控/敏感凭据元数据、Web/DBus 持久化、deleted fd 恢复等） | **开** | `full`（无总量上限，仅守磁盘安全线；注意 strict 会把 `budget` 覆盖为 `full`，需控制体积请显式用 `--logs inventory`） |
 | `lite` | 精简低负载集（不含全盘 L0 索引、包哈希大校验收窄上限、不救二进制样本仅元数据等） | 关 | `budget` |
 | `custom` | 完全由 `--only`/`--skip` 决定（也可 `--profile custom` 只用 `--only` 组合） | 关（`--zip` 覆盖） | 默认 `budget` |
 
@@ -46,8 +46,9 @@
 | `--naming timestamp` | 输出目录名追加 `_YYYYMMDD-HHMMSS` |
 | `--zip` / `--no-zip` | 覆盖档位默认打包行为 |
 | `--sensitive <metadata-only\|full>` | 敏感材料策略（默认 `metadata-only`） |
-| `--logs <full\|budget\|inventory>` | 日志策略：`inventory` 只写清单不复制日志文件；`budget` 超预算记 `skipped(LOG_BUDGET)`；`full` 全拷不截断 |
-| `--copy-logs` | 预留参数标志（IIS/DB 对应预算确认），日志超预算默认仍严格按预算记 `skipped` 并写清单 |
+| `--logs <full\|budget\|inventory>` | 日志策略：`inventory` 只写清单不复制日志文件；`budget` 超预算记 `skipped(LOG_BUDGET)`（Web 日志独立占用总预算 1/4，manifest 单条跳过记录最多写 50 条，完整列表在 `web_logs_inventory.jsonl`）；`full` 全拷不截断（`--profile strict` 会把 `budget` 提升为 `full`） |
+| `--copy-logs` | 允许 Web 日志预算超限时仍全量复制（`collect_web_logs` 中直接使预算上限变为无上限；其余日志仍按各自预算策略处理） |
+| `--imds <auto\|off>` | IMDS 只读元数据探测（默认 `auto`：直连链路本地 IP、绕代理、总预算 ≤1500ms，非云主机如实写 `reachable_cloud_instance:false`；`off` 完全关闭网络探测，`machine/imds.json` 记 `IMDS_DISABLED_BY_OPTION`；`--offline-root` 下无论 `auto` 与否都跳过网络请求） |
 | `--timeout <ms>` / `--timeout-class T-M=180000` | 覆盖 job 超时阈值（可逗号分隔多个档位覆盖） |
 | `--on-timeout <skip\|abort\|retry>` | 超时处置：`skip` 默认继续；`abort` 触发取消收尾（退出码 3）；`retry` 对该 job 重试一次再按超时跳过处理 |
 | `--ack-disk-low` | 输出盘低于 `max(10%, 2 GiB)` 安全线时强制继续，但运行中仍守 **2 GiB 硬底线** |
@@ -67,7 +68,7 @@
 命名与 WinInfoSC 风格一致；标记「可」为默认关闭可选项，需显式 `--only` 启用。
 
 ### P1 易失快照（16 项，quick 除标注外均默认开）
-- `volatile.system`（系统/内核/os-release/boot_id/uptime/容器上下文/preflight 环境 IOC 记录）
+- `volatile.system`（系统/内核/os-release/boot_id/uptime/容器上下文/preflight 环境 IOC 记录；另输出 `machine/imds.json` 可选只读 IMDS 元数据，受 `--imds auto|off` 与 `--sensitive` 控制，见第 6 节）
 - `volatile.time_sync`（`clock_adjtime` 时钟状态、时区偏移、chrony/timesyncd 配置）
 - `volatile.dmesg`（`klogctl READ_ALL` 内核 ring buffer 原文，受限记 NA；`tainted` 文件）
 - `volatile.processes`（全量进程详细字段、fd 软链样本、可疑可执行 maps、exe inode/dev 与路径 inode/dev 对账、白名单 env）
@@ -97,15 +98,15 @@
 ### P3 日志与云代理（7 项）
 - `logs.auditd`（audit 日志与轮转原样复制 + `/etc/audit` 规则/配置/audisp 远程外发配置 + `_STATUS.txt`）
 - `logs.journal`（**同时采 `/var/log/journal` 与 `/run/log/journal`**，整文件不截断；超预算 `LOG_BUDGET` 写清单）
-- `logs.syslog`（`auth.log`/`secure`/`syslog`/`messages` 等及轮转 `.gz` 整文件不截断 + `/var/log` 全量 mtime/大小清单发现日志空洞）
-- `logs.pkg_history`（apt/dpkg/yum/dnf/zypp/pacman 安装历史与 cloud-init 日志）
+- `logs.syslog`（`auth.log`/`secure`/`syslog`/`messages` 等及轮转 `.gz` 整文件不截断 + `/var/log` 全量 mtime/大小清单发现日志空洞；**v0.3.0 起并入 Web 日志采集**：扫描 `/var/log/nginx`、`/var/log/apache2`、`/var/log/httpd`，解析 Nginx/Apache 配置绝对路径日志指令，并从在线进程 `-Dcatalina.base=` 发现 Tomcat 日志目录；产出 `logs/web_logs_inventory.jsonl` 与 `logs/web_logs_summary.json`，`inventory` 只写清单、`budget` 按独立预算份额最新优先复制、超预算记 `LOG_BUDGET`）
+- `logs.pkg_history`（apt/dpkg/yum/dnf/zypp/pacman 安装历史与 cloud-init 日志；**v0.3.0 起补采 `/etc/cloud` 镜像与 `/var/lib/cloud` 文本树**，脚本与 `user-data.txt` 原样复制标 `contains_secrets=true`，`sem/` 与 `obj.pkl` 跳过并列 `logs/cloud_init_lib_listing.tsv`）
 - `logs.login_raw`（`wtmp`/`btmp`/`lastlog`/`faillog` 原始二进制复制 + 384B utmp 派生 JSONL，原始文件为权威）
-- `logs.cloud_agents`（云安全/监控代理 P0/P1/P2 采集与 `_presence.txt`；目录 >200MB 防爆包只取日志文本+全量文件清单）
+- `logs.cloud_agents`（云安全/监控代理 P0/P1/P2 采集与 `_presence.txt`；目录 >200MB 防爆包只取日志文本+全量文件清单；**v0.3.0 起补 14 组云带外运维文本树**：阿里 `aliyun-assist`、腾讯 `tat_agent`、AWS SSM 配置与任务目录、Azure `/var/lib/waagent` 与 `/var/log/azure`、GCP guest agent 等，脚本/日志复制，二进制与大文件只写 `cloud_agents/<tag>_listing.tsv` 逐文件处置清单）
 - `logs.sysstat`（`/var/log/sa` 历史性能文件，仅 strict）
 
 ### P4 容器与运行时（2 项）
 - `runtime.containers`（零 exec、零 socket API 直读 `/var/lib/docker/containers/*` 及 `daemon.json` 自定义 `data-root` 下的 `config.v2.json`/`hostconfig.json` 与 `hostname`/`hosts`/`resolv.conf` 原样复制并提取 state/mounts/privileged/binds/pid 存活对账，整文件日志按 `LOG_BUDGET` 预算复制不截断；另含 image `repositories.json`、containerd 运行 task bundle 配置、Podman 容器配置、CRI `/var/log/containers` 链接清单与 docker/containerd/iSulad/crictl 配置；无运行时记 `NOT_APPLICABLE`，目录无权限读记 `CAP_MISSING`）
-- `runtime.kubernetes`（`/etc/kubernetes/manifests` 静态 Pod 复制、kubelet 配置、kubeconfig 按敏感策略、pki 元数据清单）
+- `runtime.kubernetes`（`/etc/kubernetes` 或 `/var/lib/kubelet` 或 `/etc/rancher` 或 `/var/lib/rancher` 任一存在即触发，不再因缺 `/etc/kubernetes` 跳过 k3s/托管节点；`/etc/kubernetes/manifests` 静态 Pod 复制、k3s/RKE2 manifest 目录与 `config.yaml`、kubelet 配置、kubeconfig 按敏感策略、pki 元数据清单；主机侧 `/var/run/secrets/kubernetes.io/serviceaccount` 复制非密 `namespace`/`ca.crt`，`token` 仅 `--sensitive full` 时复制）
 
 ### P5 用户与浏览器（6 项）
 - `user.shell_history`（多用户 bash/zsh/python/mysql/psql/redis/vim 等历史原样复制，标 PII）
@@ -113,7 +114,7 @@
 - `user.recent_docs`（GTK `recently-used.xbel`、gvfs-metadata 等）
 - `user.browser`（Chrome/Chromium/Edge/Brave 等 Chromium 同源布局与 Firefox profile 的 History/Cookies/Login Data/places/login 数据库及 WAL/SHM/Local State，排除缓存，预算封顶；另输出 `user/browser_integrations.jsonl` 纯静态集成清单：Chromium `Preferences`/`Secure Preferences` 扩展设置、Firefox `extensions.json`、`pkcs11.txt` PKCS#11 原生模块路径、系统与用户 native-messaging 宿主 manifest 的 `path`/`allowed_origins`、企业策略 `ExtensionInstallForcelist`/`ExtensionSettings` 与外部扩展注册 JSON；并补全 Chrome/Edge/Brave/Chromium 策略目录、`/usr/lib64/mozilla/native-messaging-hosts`、Firefox 策略 JSON 原样复制）
 - `user.remote_access`（远控/内网穿透配置与日志文本扩展名筛选，排除二进制与安装包，仅 strict）
-- `sensitive.credentials`（kubeconfig/docker config/云 CLI 配置/npmrc/netrc/WireGuard/OpenVPN 凭据清单，默认只元数据，`full` 才复制内容标 secrets，仅 strict）
+- `sensitive.credentials`（kubeconfig/docker config/云 CLI 配置（`.aws`、`.aliyun`、`.ossutilconfig`、`.s3cfg`、`.obsutilconfig`、`.tccli`、`.config/gcloud`、`.azure` 等）/npmrc/netrc/WireGuard/OpenVPN 凭据清单，默认只元数据，`full` 才复制内容标 secrets，仅 strict）
 
 ### P6 持久化与恢复（9 项）
 - `persistence.systemd`（按 principal 区分 system 与各用户 unit 作用域，覆盖 `/run` 运行态 unit 与用户 `/run/user/<uid>/systemd/user`、`~/.local/share/systemd/user` 等目录；完整 drop-in 优先级链 `service.d` → 前缀 `foo-.service.d` → 模板 `foo@.service.d` → `<unit>.d` 及同文件名跨目录覆盖和 `/dev/null` mask 解析；多 `ExecStart` 空值重置/追加语义、`ExecCondition`/`ExecStartPre`/`ExecStart`/`ExecStartPost` 命令 argv0 静态提取及客观 `target_state`/`target_exists`/`target_executable`；模板实例展开、timer/socket/path/automount → service 间接触发关联、`masked` 标记；`generators` 原样复制、`wants/requires` 软链、`linger`；另附 `mount_autofs_hooks.json` 解析 `autofs` master/可执行程序映射、`fstab` `x-systemd.*` 关系与已挂载介质 `.autorun`/`autoopen` 标记优先级及目标静态校验）
@@ -128,7 +129,7 @@
 
 ### P7 清单与元数据（3 项核心 + 4 项默认关闭可选项）
 - `inventory.volumes`（mountinfo 解析与网络 FS 标记、`statvfs` 空间（跳过网络 FS 防卡）、块设备容量/型号/序列号、`/dev/disk/by-uuid`/`by-id` 链接清单）
-- `inventory.index`（L0 全盘元数据并发无界队列 walker，分批 `getdents` 处理、`statx` 元数据+btime、排除输出目录自身与网络挂载点、`xdev` 不跨挂载点，`index.jsonl`（权威）+ `index.efu`（Everything 合成盘符派生视图）双流式导出，SUID/SGID 附 capabilities 标志）
+- `inventory.index`（L0 全盘元数据并发队列 walker，分批 `getdents` 处理、`statx` 元数据+btime、**仅对 SUID/SGID 文件读取 `security.capability` xattr，不读取/不哈希普通文件内容**；启动时预计算输出目录规范/绝对路径做纯前缀排除（v0.3.0 起移除逐条 `canonicalize` 系统调用开销）、默认排除 `/proc`/`/sys`/`/dev`/`/run` 与网络文件系统挂载点、`xdev` 不跨其他本地挂载点，`index.jsonl`（权威）+ `index.efu`（Everything 合成盘符派生视图，流式顺序写入不排序）双写导出）
 - `inventory.kernel_meta`（BTF vmlinux 与模块 BTF、`/proc/kallsyms`、`/proc/version`、`/sys/kernel/notes` build-id 及地址掩码统计）
 - 默认关闭可选 4 项（`--only` 启用）：
   - `config.full_etc`（全 `/etc` 镜像，metadata-only 模式下自动跳过 shadow/SSH 私钥/kubeconfig 凭据文件名并记录跳过数）
@@ -200,6 +201,8 @@ print('claimed :', [l for l in b.decode().splitlines() if l.startswith('MANIFEST
 | 用户与系统 SSH 私钥、WireGuard 密钥、`~/.ssh` 未知私密文件 | 只记元数据（路径/大小/权限/mtime），公钥和配置正常复制 | 复制私钥内容并标 `contains_secrets=true` |
 | kubeconfig（`kubelet.conf`/`admin.conf`/`~/.kube/config`）、`~/.docker/config.json`、云 CLI 凭据、`.netrc` 等 | 只写 `sensitive/credentials_inventory.json` 清单（`content_collected:false`） | 复制内容并标 secrets |
 | 容器 `config.v2.json`（含 `Env` 环境变量数组） | **始终复制但标 `contains_secrets=true`**（容器配置是核心取证证据，其 Env 可能含口令，交接时注意保密） | 同左 |
+| 云助手/云扩展下发脚本、`cloud-init` 脚本与 `user-data.txt` | **默认复制原文并标 `contains_secrets=true`**（脚本正文是排查带外入侵与引导后门的直接证据，脚本可能内嵌口令；二进制与私钥扩展名跳过） | 同左 |
+| IMDS 探测（`machine/imds.json`） | 只写实例 ID、region/AZ、VPC、角色名与 STS 的 **AccessKeyId + Expiration**；Secret/Token 原文不落盘，绝不请求 `user-data` 或 OAuth Token 端点 | 角色凭证完整 JSON 另存 `machine/imds_*_credentials_full.json` 并标 `contains_secrets=true` |
 
 所有 `contains_secrets=true` 的文件在严格档打包后都在同一个 zip 内——严格档 zip 含高敏感原始材料，请勿未授权外传。
 

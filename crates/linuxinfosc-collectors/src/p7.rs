@@ -231,6 +231,8 @@ fn walk_l0(ctx: &mut CollectorContext, jsonl_rel: &str, efu_rel: Option<&str>) {
     let root_phys = ctx.resolve_src("/");
     let root_logical = "/".to_string();
 
+    let out_abs = std::path::absolute(&ctx.evidence_dir).unwrap_or_else(|_| ctx.evidence_dir.clone());
+
     let mut excludes: Vec<String> = vec!["/proc".into(), "/sys".into(), "/dev".into(), "/run".into()];
     {
         let mi_txt = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -253,6 +255,7 @@ fn walk_l0(ctx: &mut CollectorContext, jsonl_rel: &str, efu_rel: Option<&str>) {
         let excl = excludes.clone();
         let rootp = root_phys.clone();
         let outc = out_canon.clone();
+        let outa = out_abs.clone();
         let cancel = ctx.cancel.clone();
         handles.push(std::thread::spawn(move || {
             loop {
@@ -283,7 +286,7 @@ fn walk_l0(ctx: &mut CollectorContext, jsonl_rel: &str, efu_rel: Option<&str>) {
                             let logical = format!("/{}", rel.trim_start_matches('/'));
                             let logical = if logical.len() > 1 { logical.trim_end_matches('/').to_string() } else { logical };
                             if excl.iter().any(|ex| path_prefix_match(&logical, ex)) { continue; }
-                            if phys.starts_with(&outc) || std::fs::canonicalize(&phys).map(|p| p.starts_with(&outc)).unwrap_or(false) {
+                            if phys.starts_with(&outc) || phys.starts_with(&outa) {
                                 continue;
                             }
                             match statx_or_lstat(&phys, &logical) {

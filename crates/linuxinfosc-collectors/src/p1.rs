@@ -194,6 +194,29 @@ pub fn system(ctx: &mut CollectorContext) {
     let _ = ctx.write_json("machine/system.json", &body, Some("/etc/os-release"), false);
     ctx.copy_logical("/etc/os-release", 1 << 20, false, false).ok();
     ctx.copy_logical("/proc/version", 1 << 20, false, false).ok();
+
+    if ctx.opts.imds == "off" || ctx.opts.offline_root.is_some() {
+        let _ = ctx.write_json("machine/imds.json", &json!({
+            "skipped": true,
+            "reason": if ctx.opts.imds == "off" { "IMDS_DISABLED_BY_OPTION" } else { "OFFLINE_ROOT_MODE_NO_NETWORK" },
+            "imds_mode": ctx.opts.imds,
+        }), None, false);
+    } else {
+        let dmi_vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default().trim().to_string();
+        let dmi_product = std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default().trim().to_string();
+        let outcome = linuxinfosc_platform::imds::probe_imds(ctx.sensitive_full(), 1500);
+        let mut report = outcome.report;
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("imds_mode".to_string(), json!(ctx.opts.imds));
+            obj.insert("sensitive_policy".to_string(), json!(if ctx.sensitive_full() { "full" } else { "metadata-only" }));
+            obj.insert("dmi_sys_vendor".to_string(), json!(dmi_vendor));
+            obj.insert("dmi_product_name".to_string(), json!(dmi_product));
+        }
+        let _ = ctx.write_json("machine/imds.json", &report, Some("/sys/class/dmi/id/sys_vendor"), false);
+        for (fname, val) in outcome.full_secrets {
+            let _ = ctx.write_json(&format!("machine/{fname}"), &val, None, true);
+        }
+    }
 }
 
 pub fn time_sync(ctx: &mut CollectorContext) {

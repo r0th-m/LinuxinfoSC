@@ -349,7 +349,11 @@ pub fn remote_access(ctx: &mut CollectorContext) {
 
 pub fn credentials(ctx: &mut CollectorContext) {
     let home_files = [".kube/config", ".docker/config.json", ".aws/credentials", ".aws/config",
-                      ".aliyun/config.json", ".npmrc", ".pypirc", ".netrc", ".git-credentials"];
+                      ".aliyun/config.json", ".ossutilconfig", ".s3cfg", ".obsutilconfig",
+                      ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+                      ".tccli/default.configure", ".config/gcloud/application_default_credentials.json",
+                      ".config/gcloud/credentials.db"];
+    let home_cred_dirs = [".azure", ".config/gcloud/legacy_credentials", ".tccli"];
     let mut entries = Vec::new();
     let full = ctx.sensitive_full();
 
@@ -367,6 +371,29 @@ pub fn credentials(ctx: &mut CollectorContext) {
                 "mtime_secs": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
                 "content_collected": copied,
             }));
+        }
+        for d in home_cred_dirs {
+            let d_logical = format!("{home}/{d}");
+            let d_rp = ctx.resolve_src(&d_logical);
+            if !d_rp.is_dir() { continue; }
+            if let Ok(rd) = std::fs::read_dir(&d_rp) {
+                for e in rd.flatten().take(200) {
+                    let ep = e.path();
+                    if !ep.is_file() { continue; }
+                    let fname = e.file_name().to_string_lossy().into_owned();
+                    if fname.ends_with(".log") || fname.ends_with(".lock") { continue; }
+                    let logical = format!("{d_logical}/{fname}");
+                    let copied = if full {
+                        ctx.copy_logical(&logical, 32 << 20, false, true).is_ok()
+                    } else { false };
+                    let meta = std::fs::metadata(&ep).ok();
+                    entries.push(json!({
+                        "user": label, "path": logical, "size": meta.as_ref().map(|m| m.len()),
+                        "mtime_secs": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                        "content_collected": copied,
+                    }));
+                }
+            }
         }
     }
 

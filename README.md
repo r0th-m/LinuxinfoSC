@@ -13,7 +13,22 @@ LinuxInfoSC 是与 **WinInfoSC（Rust 版）** 对齐的 Linux 应急响应采�
 
 > **发布与留存规则**：自 `v0.2.0` 起，每次正式更新都会递增 `Cargo.toml` 版本号（二进制 `--version` 同步变化），并创建独立的 Git tag 与 GitHub Release（见 <https://github.com/r0th-m/LinuxinfoSC/releases>）。**不同版本的 Release 与 tag 一律保留，绝不删除旧版本、绝不覆盖旧附件或移动已发布 tag**，方便回溯与对比取证。
 
-### v0.2.0（当前版本，对应 Release `v0.2.0`）
+### v0.3.0（当前版本，对应 Release `v0.3.0`）
+
+**更新主题：云上应急采集增强、Web 访问与错误日志补采、L0 全盘索引性能优化**（保持**纯采集不研判**、**55 个采集器 ID 不变**、**静态 musl 零外部命令执行**、**零新增第三方 crate 依赖**）。
+
+- **`logs.syslog` 新增 Web 访问/错误日志正文补采**（旧版 `persistence.web` 只收 Web 配置不收日志正文，`logs.syslog` 只收顶层 `auth.log`/`messages` 等，导致主机 Nginx/Apache 访问日志缺失）：现覆盖 `/var/log/nginx`、`/var/log/apache2`、`/var/log/httpd` 下的访问/错误及自定义 `.log` 文件与轮转文件；解析 Nginx/Apache 配置里的绝对路径 `access_log`/`error_log`/`CustomLog`/`ErrorLog`（含变量 `$host` 的动态路径只计数不硬猜）；并从在线进程 cmdline 的 `-Dcatalina.base=` 定位非标准目录 Tomcat 日志目录。输出 `logs/web_logs_inventory.jsonl` 与 `logs/web_logs_summary.json`。预算策略：`budget` 使用独立 Web 预算份额（总日志预算的 1/4），按“活跃访问/错误日志 → 普通未压缩轮转 → `.gz` 压缩轮转、同组按 mtime 新到旧”优先级复制，超预算记 `skipped(LOG_BUDGET)`（manifest 内单条跳过记录封顶 50 条防刷爆，完整清单在 inventory JSONL 与 summary 计数中）；`inventory` 只写清单不复制正文（修复了旧版 `syslog` 在 `inventory` 下提前 return 的问题）。
+- **云带外运维通道文本树采集（并入 `logs.cloud_agents`）**：在原有云安全/监控 agent 目录之外，新增 14 组云运维/扩展组件文本树——阿里云助手 `aliyun-assist`（`/usr/local/share/aliyun-assist` 等）、腾讯云自动化助手 `tat_agent`、AWS SSM `/etc/amazon/ssm` 与任务工作目录 `/var/lib/amazon/ssm`、Azure WALinuxAgent `/var/lib/waagent`（含 Custom Script 等扩展下发脚本）与 `/var/log/azure` 扩展日志及 `/var/log/waagent.log`、GCP guest agent 目录。规则：脚本/日志/文本配置原样复制，下发脚本与 provisioning 文件标 `contains_secrets=true`；二进制、压缩包、`*.pkl` 和超大文件**只写逐文件处置 TSV 清单不复制内容**；私钥命名文件跳过。`_presence.txt` 与 `summary.json` 同步记录每个树的 `COPIED / SKIP_TYPE / SKIP_SIZE / SKIP_TOTAL_BUDGET / SYMLINK_ONLY` 处置。
+- **`cloud-init` 配置与启动脚本补齐（并入 `logs.pkg_history`）**：在原 `/var/log/cloud-init*.log` 基础上，补采 `/etc/cloud` 全目录（含 `cloud.cfg` / `cloud.cfg.d` 的 `runcmd`/`bootcmd`）和 `/var/lib/cloud` 文本树（`instance/scripts/per-boot` 等持久化脚本与 `user-data.txt` **默认复制原文并标 `contains_secrets=true`**，因为引导脚本本身是后门排查的直接证据，可能内嵌初始化口令），跳过 `sem/` 信号量目录并记录到 `logs/cloud_init_lib_listing.tsv`。
+- **`runtime.kubernetes` 非 kubeadm 门控修复**：旧版 `/etc/kubernetes` 不存在即整项 `NOT_APPLICABLE`；现改为 `/etc/kubernetes`、`/var/lib/kubelet`、`/etc/rancher`、`/var/lib/rancher` 任一存在即采集，覆盖 k3s/RKE2 manifest 目录与 `config.yaml`；kubeconfig 路径扩充至 `/var/lib/kubelet/kubeconfig`、`/etc/rancher/k3s/k3s.yaml`、`rke2.yaml` 等（仍按 `--sensitive` 门控）；主机侧 ServiceAccount 目录复制非密 `namespace` 与 `ca.crt`，`token` 仅 `--sensitive full` 时复制。
+- **云 CLI 凭据路径扩充（并入 `sensitive.credentials`）**：新增 `.ossutilconfig`（阿里 OSS 工具）、`.s3cfg`（s3cmd）、`.obsutilconfig`、腾讯云 `.tccli` 目录、谷歌云 `.config/gcloud`（含 `application_default_credentials.json`、`credentials.db`、legacy 目录）与 `.azure` 目录文件清单；仍严格遵循 `--sensitive metadata-only`（默认只记元数据 `content_collected:false`）/`full`（复制内容标 secrets）。
+- **新增可选 IMDS 只读探测（并入 `volatile.system`，输出 `machine/imds.json`，参数 `--imds <auto|off>` 默认 `auto`）**：
+  - 用纯 Rust `std::net::TcpStream` 直连字面 IPv4 地址（`169.254.169.254`、阿里备用 `100.100.100.200`），**不经 DNS 查询、不受任何 HTTP 代理环境变量影响、不调 curl/wget/外部 shell**；支持 AWS IMDSv2 token、Azure `Metadata: true`、GCP `Metadata-Flavor: Google` 请求头。
+  - 超时与预算：单请求连接/读写超时约 120–300ms，整体硬预算 **1500ms**（预算耗尽提前收尾并如实记录 `budget_exhausted`）；非云主机连不上时快速失败并写 `reachable_cloud_instance=false`；`--offline-root` 离线模式自动跳过网络探测并写明 `OFFLINE_ROOT_MODE_NO_NETWORK`。
+  - 安全边界：**绝不请求 `user-data`/`customData` 路径，也绝不请求任何 OAuth Token 端点**（GCP `/token`、Azure `oauth2/token`）；`metadata-only`（默认）只提取实例 ID、region/AZ、VPC、安全组、绑定 RAM/IAM 角色名以及 STS 临时凭证的 **AccessKeyId 和 Expiration**（用于到 ActionTrail/CloudTrail 按 `userIdentity.accessKeyId` 关联审计事件），**Secret/Token 原文立即丢弃不落盘**；仅 `--sensitive full` 才把角色凭证完整 JSON 另存为 `machine/imds_*_credentials_full.json` 并标 `contains_secrets=true`。Azure compute 元数据也递归剥离了敏感字段。
+- **`inventory.index` L0 索引性能优化**：移除遍历每个文件时对该条目调用 `std::fs::canonicalize` 的多余开销（原实现对每个非软链普通文件都多做一次从根到叶的完整路径解析，海量文件下额外产生大量目录 `lstat`/软链 syscall）；改为启动时一次性计算输出目录规范路径与绝对路径，遍历时纯前缀比较排除自身输出目录（语义不变）。另将 `verify` 输出中的 `verifier_version` 由硬编码 `linuxinfosc-0.1.0` 修正为真实编译版本号。
+
+### v0.2.0（对应留存 Release `v0.2.0`）
 
 **更新主题：持久化与浏览器静态解析增强、离线根防逃逸修复、证据自身权限加固**（参考 MIT 许可的 Microsoft Autoruns for Linux 静态适配器语义，归属与许可全文见 `LICENSES/NOTICE.md`；保持零外部命令执行、纯采集不研判、55 个采集器 ID 不变、零新增第三方 crate 依赖）。
 
@@ -71,14 +86,14 @@ md5sum -c MD5SUMS.txt
 sha256sum -c SHA256SUMS.txt
 
 # 或单独核对某一个文件
-md5sum LinuxInfoSC_0.2.0_linux_x86_64.tar.gz
-sha256sum LinuxInfoSC_0.2.0_linux_x86_64.tar.gz
+md5sum LinuxInfoSC_0.3.0_linux_x86_64.tar.gz
+sha256sum LinuxInfoSC_0.3.0_linux_x86_64.tar.gz
 ```
 
 ```bat
 :: Windows（无需安装任何工具，系统自带 certutil）
-certutil -hashfile LinuxInfoSC_0.2.0_linux_x86_64.tar.gz MD5
-certutil -hashfile LinuxInfoSC_0.2.0_linux_x86_64.tar.gz SHA256
+certutil -hashfile LinuxInfoSC_0.3.0_linux_x86_64.tar.gz MD5
+certutil -hashfile LinuxInfoSC_0.3.0_linux_x86_64.tar.gz SHA256
 ```
 
 > MD5 方便快速比对，但由于 MD5 在密码学上已不再抗碰撞，**防恶意篡改请以 SHA-256（及包内 `custody.json` / `build-info.json` 的逐文件 SHA-256）为准**。解压后还可运行 `./linuxinfosc verify <证据包.zip> --deep` 校验证据归档自身的闭合并执行 SHA-256 重算。
@@ -200,7 +215,24 @@ cargo test --workspace
 
 ## 6. 实测状态与诚实边界（必读）
 
-**已在两台 Ubuntu VMware 实机 VM 完成真机测试**（测试二进制通过 cargo 远程 musl runner 传到 VM 上用 root 原生执行，不是只在 Windows 上跑解析器单测）：
+### v0.3.0 本轮实测记录（2027-01-01）
+
+- **测试与运行环境**：交叉编译 `x86_64-unknown-linux-musl` 产物（静态 musl ELF，`build-release.py` 校验无 `PT_INTERP`），测试可执行文件通过 SFTP 传至 VM-A（Ubuntu 24.04，内核 `7.0.0-44`）以 root 原生执行。共 **52 项测试全部通过、0 失败**（43 个原有 + 9 个新增：IMDS 脱敏剥离/嵌套敏感字段清理/Content-Length 与 chunked HTTP 解析 3 项单测，以及 Web 日志三种策略与配置自定义路径、云助手/waagent/SSM 文本树与二进制跳过清单、`cloud-init` 脚本/user-data 与 `obj.pkl` 跳过、非 kubeadm kubelet+k3s 门控与 kubeconfig 敏感策略、云 CLI 凭据 metadata-only/full 分支、离线根 IMDS 跳过、L0 自输出目录排除 6 项集成测试）。
+- **CLI 与离线保护**：`--imds bogus` 返回退出码 4；`--imds off` 正常采集且 `machine/imds.json` 记 `skipped: true`、`IMDS_DISABLED_BY_OPTION`；`--offline-root` 下 `imds.json` 记 `OFFLINE_ROOT_MODE_NO_NETWORK` 零网络请求。VM-A 剩余磁盘约 5.8 GB 低于 8.4 GB 预检安全线时未加确认如实返回退出码 2（`DISK_LOW` 保护再次验证生效），测试加 `--ack-disk-low` 执行并全程复查空间，结束后临时文件全部清理、磁盘占用恢复原值。
+- **在线真机采集与归档校验**：
+  - `strict --zip`（本次改动相关采集器子集，`--logs full`，含云凭据与云文本树）退出码 0，`verify --deep` 返回 `verified: true`、closure `expected=actual` 闭合、`problems: []`。VM-A 实机上 `cloud-init` 除原有 2 个日志外新增采回 **64 个 `/etc/cloud` 配置文件**与 `/var/lib/cloud` 下 **13 个引导脚本/文本文件**（跳过 4 个二进制/缓存与 2 个 `sem` 锁文件、1 个软链只记录清单）。
+  - `standard` 全档（`--logs inventory`）退出码 0：该档位 45 个默认开启 ID 中 43 个 `AVAILABLE`、2 个 `NOT_APPLICABLE`、**0 个 FAILED**；55 个采集器 ID 契约测试保持 `SPECS.len() == 55`。
+- **L0 索引实测**：在 VM-A 构造 5 层深目录下 **100,000 个文件**的离线根树，`inventory.index`（`--imds off`）耗时 **1078 ms**，`files=100000`、0 errors，`index.efu` 行数 100,246（含表头，与索引条目一一对应）。移除逐条 `canonicalize` 后的海量碎片化场景收益取决于底层磁盘 `getdents`/`statx` 元数据读取速度，本工具 L0 不读普通文件内容、不读数据块，因此对“文件数据块碎片化”本身不敏感（详见 README 与使用说明）。
+- **IMDS 非云探测实测**：在 VM-A（非云 VMware 虚机）上 `auto` 模式总耗时 **928 ms**（<1500 ms 预算）、`budget_exhausted=false`、探测 5 次后如实输出 `reachable_cloud_instance: false`。
+- **v0.3.0 诚实未覆盖项**：
+  1. **IMDS 正向真机（真实云厂商 ECS/EC2/ Azure VM / GCP CE 上存在绑定角色与 STS 凭证时的返回值解析）尚未在真实云主机实测**——HTTP 解析、脱敏逻辑和非云超时分支已测试，首次上真实云主机使用建议先跑 `--only volatile.system --no-zip` 核对 `machine/imds.json` 字段并确认 Secret 未落盘。
+  2. 阿里云 `aliyun-assist`、腾讯 `tat_agent`、Azure `waagent` 扩展目录等路径按各厂商常见安装位置收录，VM-A 为非阿里云/腾讯云 Azure 主机（多为目录不存在分支），**不同厂商真实机器上的目录布局差异需现场样本复核**（采集器只读，多列候选路径不会产生误写）。
+  3. **Legacy 纯 bash 兜底脚本（`LinuxInfoSC-Legacy.sh`）本轮未同步扩展上述云文本树与 IMDS 探测**——这些增强仅在 Rust 主程序生效；Legacy 轨仍维持原有 bash 内建兜底能力。
+  4. VM-B（Ubuntu 18.04 / 内核 5.4）本轮打包验证时处于离线状态，52 项测试未在 5.4 原生内核上重跑；5.4 用户态根内解析回退路径已由 v0.2.0 的强制回退测试覆盖。
+
+---
+
+**历史记录（v0.1.0 / v0.2.0）：已在两台 Ubuntu VMware 实机 VM 完成真机测试**（测试二进制通过 cargo 远程 musl runner 传到 VM 上用 root 原生执行，不是只在 Windows 上跑解析器单测）：
 
 | 实测环境 | 内核 | bash | glibc | Docker | tracefs 实际路径 | Python |
 | --- | --- | --- | --- | --- | --- | --- |
